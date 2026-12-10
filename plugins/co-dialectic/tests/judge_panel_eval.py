@@ -27,7 +27,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 CORPUS_DIR = ROOT / "tests" / "corpus"
-HARNESS = ROOT / "skills" / "judge-panel" / "scripts" / "judge_panel.ts"
+HARNESS = ROOT / "skills" / "jury" / "scripts" / "jury_panel.ts"
 
 
 TRUTHY = {"1", "true", "yes", "on"}

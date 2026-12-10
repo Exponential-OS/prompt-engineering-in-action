@@ -5,7 +5,7 @@
  * TaskCompleted hook (Claude Code agent teams, v2.1.32+ experimental).
  * When a teammate marks a task complete, this gate runs the judge-panel
  * cascade (Gemini + GPT cross-family jurors via the EXISTING
- * skills/judge-panel/scripts/judge_panel.ts harness) on the task content.
+ * skills/jury/scripts/jury_panel.ts harness) on the task content.
  *
  * Exit semantics (per Claude Code TaskCompleted contract):
  *   exit 0 → completion proceeds
@@ -21,7 +21,7 @@
  * unreviewable task must not complete as if it were reviewed.
  *
  * Design notes:
- *   - Calls judge_panel.ts UNCHANGED (P2/P3 — the harness is the platform).
+ *   - Calls jury_panel.ts UNCHANGED (P2/P3 — the harness is the platform).
  *     Spec: the co-dialectic product folder in the maintainer's workspace
  *     co-dialectic/spec-judge-panel-on-workflow-2026-06-04.md (amended:
  *     Workflow re-platform cancelled; this gate promoted to deliverable).
@@ -84,10 +84,10 @@ async function main(): Promise<number> {
   if (artifact.length < MIN_ARTIFACT_CHARS) return 0; // nothing substantive to judge
 
   const pluginRoot = process.env.CLAUDE_PLUGIN_ROOT;
-  const harness = `${pluginRoot}/skills/judge-panel/scripts/judge_panel.ts`;
+  const harness = `${pluginRoot}/skills/jury/scripts/jury_panel.ts`;
   if (!pluginRoot || !(await Bun.file(harness).exists())) {
     console.error(
-      `[judge-gate] BLOCKED (FAIL-HARD): ${GATE_ENV}=1 but judge_panel.ts not found at ${harness}.\n` +
+      `[judge-gate] BLOCKED (FAIL-HARD): ${GATE_ENV}=1 but jury_panel.ts not found at ${harness}.\n` +
         `Fix: reinstall co-dialectic plugin, or unset ${GATE_ENV} to disable the gate.`,
     );
     return 2;

@@ -525,11 +525,11 @@ fetch_skill_extras() {
     case "$skill_name" in
         judge-panel)
             mkdir -p "$skill_dir/scripts"
-            if curl -fsSL "$REPO/plugins/co-dialectic/skills/judge-panel/scripts/judge_panel.ts" -o "$skill_dir/scripts/judge_panel.ts"; then
-                chmod +x "$skill_dir/scripts/judge_panel.ts" 2>/dev/null || true
-                echo "      └─ scripts/judge_panel.ts (cascade harness)"
+            if curl -fsSL "$REPO/plugins/co-dialectic/skills/jury/scripts/jury_panel.ts" -o "$skill_dir/scripts/jury_panel.ts"; then
+                chmod +x "$skill_dir/scripts/jury_panel.ts" 2>/dev/null || true
+                echo "      └─ scripts/jury_panel.ts (cascade harness)"
             else
-                echo "      └─ ⚠️  failed to fetch scripts/judge_panel.ts — judge-panel will not be functional"
+                echo "      └─ ⚠️  failed to fetch scripts/jury_panel.ts — jury will not be functional"
             fi
             ;;
         waky-waky)

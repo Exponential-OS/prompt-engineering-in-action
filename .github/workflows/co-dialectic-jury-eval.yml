@@ -1,21 +1,23 @@
-name: co-dialectic-judge-panel-eval
+name: co-dialectic-jury-eval
 
-# Auto-triggers when judge panel logic or eval corpus changes.
-# Also manually triggerable: Actions tab → co-dialectic-judge-panel-eval → Run workflow.
+# Auto-triggers when jury logic or eval corpus changes.
+# NOTE: this path filter is load-bearing. A stale filter does not fail --
+# the job simply never fires and CI stays green because nothing ran.
+# Also manually triggerable: Actions tab → co-dialectic-jury-eval → Run workflow.
 # Local-dev gate: CI installs Bun for harness compatibility, then the eval
 # skips when OAuth judge CLIs are unavailable on GitHub runners.
 
 on:
   push:
     paths:
-      - 'plugins/co-dialectic/skills/judge-panel/**'
+      - 'plugins/co-dialectic/skills/jury/**'
       - 'plugins/co-dialectic/tests/**'
-      - '.github/workflows/co-dialectic-judge-panel-eval.yml'
+      - '.github/workflows/co-dialectic-jury-eval.yml'
   pull_request:
     paths:
-      - 'plugins/co-dialectic/skills/judge-panel/**'
+      - 'plugins/co-dialectic/skills/jury/**'
       - 'plugins/co-dialectic/tests/**'
-      - '.github/workflows/co-dialectic-judge-panel-eval.yml'
+      - '.github/workflows/co-dialectic-jury-eval.yml'
   workflow_dispatch:
 
 jobs:

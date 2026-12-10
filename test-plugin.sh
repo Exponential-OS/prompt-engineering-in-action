@@ -363,11 +363,11 @@ if [ "$CHECK_SMOKE" = true ]; then
     done
     [ "$SKILL_FAIL" -eq 0 ] && pass "All skills landed in temp HOME" || fail "$SKILL_FAIL skill(s) missing after install"
 
-    # Verify judge_panel.ts hook landed (fetch_skill_extras downloads it for judge-panel)
-    if [ -f "$TMP_HOME/.claude/skills/judge-panel/scripts/judge_panel.ts" ]; then
-        pass "judge-panel hook installed: scripts/judge_panel.ts"
+    # Verify jury_panel.ts hook landed (fetch_skill_extras downloads it for jury)
+    if [ -f "$TMP_HOME/.claude/skills/jury/scripts/jury_panel.ts" ]; then
+        pass "jury hook installed: scripts/jury_panel.ts"
     else
-        fail "judge-panel hook missing: scripts/judge_panel.ts not found after install"
+        fail "jury hook missing: scripts/jury_panel.ts not found after install"
     fi
 
     # Protocol 12 / hygiene retired in v4.x — assert it is NOT installed on fresh install
@@ -428,9 +428,9 @@ else
     done
     [ "$PI_FAIL" -eq 0 ] && pass "All skills in plugin cache" || fail "$PI_FAIL skill(s) missing from plugin cache"
 
-    # Verify judge_panel.ts hook is present in plugin cache
-    if [ -f "$PI_CACHE/judge-panel/scripts/judge_panel.ts" ]; then
-        pass "Plugin cache: judge-panel hook (scripts/judge_panel.ts)"
+    # Verify jury_panel.ts hook is present in plugin cache
+    if [ -f "$PI_CACHE/jury/scripts/jury_panel.ts" ]; then
+        pass "Plugin cache: jury hook (scripts/jury_panel.ts)"
     else
         fail "Plugin cache: judge-panel hook missing"
     fi
@@ -535,6 +535,66 @@ else
   fail "G4 catalog advertises absent plugin(s):$g4
   FIX: remove the entry or vendor the plugin. An install that resolves to nothing
   looks identical to an install that worked."
+fi
+
+# G6 — the inverse of G4: a plugin dir that the catalog does not list is
+# UNINSTALLABLE, so it is dead code that still reads as a source of truth. codi
+# carried plugins/jury for five months this way -- not in the catalog, therefore
+# installable by nobody, while being the third divergent fork of one 1.3k-line
+# file (1341 / 1352 / 1327 lines). A reader grepping the tree finds it and cannot
+# tell it is unreachable.
+g6=""
+for d in plugins/*/; do
+  nm=$(basename "$d")
+  python3 -c "
+import json,sys
+d=json.load(open('.claude-plugin/marketplace.json'))
+names={(p.get('name') or '') for p in d.get('plugins',[])}
+srcs={(p.get('source') or '').rstrip('/').split('/')[-1] for p in d.get('plugins',[])}
+sys.exit(0 if ('$nm' in names or '$nm' in srcs) else 1)
+" 2>/dev/null || g6="$g6
+  plugins/$nm (no catalog entry -- installable by nobody)"
+done
+if [ -z "$g6" ]; then
+  pass "G6 no uninstallable plugin directories"
+else
+  fail "G6 plugin dir(s) the catalog does not list:$g6
+  FIX: add a catalog entry or delete the directory. An uninstallable copy is
+  not a backup, it is a fork that nothing tests and everything can misread."
+fi
+
+# G7 — after the judge-panel -> jury rename, nothing live may still point at the
+# old path. A dangling path is not a compile error in a shell/markdown tree: it
+# fails at RUN time, in the gate that was supposed to catch failures, which is
+# the worst place to discover it. CHANGELOG/RESULTS keep the old name on purpose
+# (they are history), and the deprecation shim names it by definition.
+OLD_DIR="judge""-panel"; OLD_TS="judge""_panel.ts"   # split so this gate does not match itself
+g7=$(grep -rn "skills/${OLD_DIR}\|${OLD_TS}" . 2>/dev/null \
+     | grep -v '^\./\.git/' \
+     | grep -vE "CHANGELOG|RESULTS\.md|skills/${OLD_DIR}/SKILL\.md|docs/plans/" \
+     | grep -vE 'before 5\.0\.0|pre-rename|was `judge_panel' || true)
+if [ -z "$g7" ]; then
+  pass "G7 no live reference to the pre-rename judge-panel path"
+else
+  fail "G7 dangling pre-rename path reference(s):
+$(echo "$g7" | head -6)
+  FIX: point at skills/jury/scripts/jury_panel.ts. The rename moved the file;
+  these would resolve to nothing at run time."
+fi
+
+# G8 — the deprecation shim must exist and must FORWARD, not reimplement.
+# A rename without forwarding is how a CLI loses trust; a shim that reimplements
+# its target is the second source of truth this release spent its time deleting.
+SHIM="$SKILLS_DIR/judge-panel/SKILL.md"
+if [ ! -f "$SHIM" ]; then
+  fail "G8 deprecation shim missing at $SHIM
+  FIX: judge-panel was renamed to jury; leave an alias that forwards for one
+  minor so the old name prints the new one instead of failing to resolve."
+elif grep -q 'skills/jury/scripts/jury_panel.ts' "$SHIM" && grep -qi 'deprecat' "$SHIM"; then
+  pass "G8 judge-panel shim exists and forwards to jury"
+else
+  fail "G8 shim at $SHIM does not forward to jury
+  FIX: it must name skills/jury/scripts/jury_panel.ts and say it is deprecated."
 fi
 
 # G5 — the user-visible version string must equal the gated **Version:** field.

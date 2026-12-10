@@ -60,7 +60,7 @@ for T3-T4 work.
 ## The five orchestration tasks
 
 Each task is one rubric in the existing judge-panel harness
-(`scripts/judge_panel.ts`). The harness does the cross-family cheap-agent
+(`scripts/jury_panel.ts`). The harness does the cross-family cheap-agent
 cascade; this skill is the prose contract that names the tasks and routes
 calls. **No parallel Python harness** — REUSE.
 
@@ -78,7 +78,7 @@ All five rubrics return the standard judge-panel JSON:
 ## How the active model invokes Codi Agents
 
 ```
-bun run plugins/co-dialectic/skills/judge-panel/scripts/judge_panel.ts \
+bun run plugins/co-dialectic/skills/jury/scripts/jury_panel.ts \
   --rubric <slug> \
   --artifact-file <path> \
   --silent
@@ -87,7 +87,7 @@ bun run plugins/co-dialectic/skills/judge-panel/scripts/judge_panel.ts \
 Or inline:
 
 ```
-bun run plugins/co-dialectic/skills/judge-panel/scripts/judge_panel.ts \
+bun run plugins/co-dialectic/skills/jury/scripts/jury_panel.ts \
   --rubric prompt-sharpen \
   --artifact "make a thing that does the stuff" \
   --silent
@@ -228,7 +228,7 @@ FAIL-HARD.
 ## Smoke test — verify the skill end-to-end
 
 ```bash
-bun run plugins/co-dialectic/skills/judge-panel/scripts/judge_panel.ts \
+bun run plugins/co-dialectic/skills/jury/scripts/jury_panel.ts \
   --rubric prompt-sharpen \
   --artifact "make a thing that does stuff with the data" \
   --silent
@@ -265,7 +265,7 @@ data type, intent clear). Cost reported in `cost_usd_estimate` should be
 - ❌ Caching agent verdicts across sessions — verdicts are session-scoped;
   the underlying state may have changed.
 - ❌ Adding new rubrics by writing a parallel harness — extend
-  `judge_panel.ts`'s `RUBRICS` dict, never duplicate the cascade code.
+  `jury_panel.ts`'s `RUBRICS` dict, never duplicate the cascade code.
 - ❌ Using Haiku as a Codi Agent — it's still Anthropic-tier; defeats the
   cost separation.
 - ❌ Skipping the health probe at session start — the user needs to know

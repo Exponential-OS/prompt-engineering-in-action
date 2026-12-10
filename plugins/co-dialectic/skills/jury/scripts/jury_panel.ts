@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * judge_panel.ts — Judge-panel cascade-then-jury harness (OAuth local-CLI edition).
+ * jury_panel.ts — jury cascade-then-jury harness (OAuth local-CLI edition).
  *
  * Small-fish first: ≥2 cross-family cheap judges in parallel.
  * Escalate to one big-fish cross-family tiebreaker on disagreement or low confidence.
@@ -29,9 +29,9 @@
  * Reads model pins from $CO_DIALECTIC_ENV (default: ~/.co-dialectic/.env).
  *
  * Usage:
- *     bun run judge_panel.ts --rubric hallucination --artifact "..."
- *     bun run judge_panel.ts --rubric hallucination --artifact-file ./artifact.txt
- *     bun run judge_panel.ts --rubric custom --rubric-text "..." --artifact "..."
+ *     bun run jury_panel.ts --rubric hallucination --artifact "..."
+ *     bun run jury_panel.ts --rubric hallucination --artifact-file ./artifact.txt
+ *     bun run jury_panel.ts --rubric custom --rubric-text "..." --artifact "..."
  *
  * Output: single JSON object on stdout. Errors on stderr.
  */
@@ -549,7 +549,7 @@ function ensureCli(
     family,
     ["CLI_NOT_INSTALLED"],
     `\`${binName}\` not on PATH — install + authenticate the OAuth CLI, ` +
-      "See judge_panel.ts docstring for setup.",
+      "See jury_panel.ts docstring for setup.",
   );
 }
 
@@ -865,7 +865,7 @@ const REAL_VERDICTS: Verdict[] = ["pass", "fail", "uncertain"];
  *
  * XOS-207 built that flag. It put the signal in the JSON and left the exit code
  * alone, so the only callers protected by it were the ones that parse the JSON.
- * Any `judge_panel.ts … && merge` saw a clean exit and merged unreviewed code.
+ * Any `jury_panel.ts … && merge` saw a clean exit and merged unreviewed code.
  * "I checked nothing" and "I checked and approved" were the same signal.
  *
  * A verdict of `fail` is deliberately still 0: that is the gate WORKING, the
@@ -1180,8 +1180,8 @@ async function runCascade(
 
 function printUsageError(msg: string): never {
   process.stderr.write(
-    `judge_panel.ts: ${msg}\n\n` +
-      "Usage: bun run judge_panel.ts --rubric <slug> (--artifact <text> | --artifact-file <path>)\n" +
+    `jury_panel.ts: ${msg}\n\n` +
+      "Usage: bun run jury_panel.ts --rubric <slug> (--artifact <text> | --artifact-file <path>)\n" +
       "                                  [--rubric-text <text>] [--tiebreaker <model>]\n" +
       "                                  [--persona <name(s)>]\n" +
       "                                  [--silent]\n" +

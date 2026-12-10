@@ -18,7 +18,7 @@ import {
   buildPrompt,
   resolvePersona,
   RUBRIC_DEFAULT_PERSONAS,
-} from "../skills/judge-panel/scripts/judge_panel.ts";
+} from "../skills/jury/scripts/jury_panel.ts";
 
 // ── buildPrompt — persona injection ─────────────────────────────────────────
 
