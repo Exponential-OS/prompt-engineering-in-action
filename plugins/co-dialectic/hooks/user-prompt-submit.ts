@@ -73,6 +73,7 @@ interface CodiState {
   last_protocol_ts?: string | null;
   last_session_start_ts?: string | null;
   installed_version?: string | null;
+  install_scope?: string | null;
   wildcard: boolean;
   session_start_ts: string;
   version: string;
@@ -180,6 +181,37 @@ export function resolveInstalledVersion(state?: Partial<CodiState> | null): stri
   return state?.installed_version ?? state?.version ?? "unknown";
 }
 
+/**
+ * XOS-456: which INSTALL is running, not which versions exist.
+ *
+ * Anand had co-dialectic 4.47.0, 4.47.4, 4.47.5 and 4.47.6 in the user cache at
+ * once, a registry naming 4.47.5 twice, and a session actually running 4.47.6 --
+ * a version present in NO registry entry. Asked "what is live?", every index
+ * agreed with every other index and none agreed with the process.
+ *
+ * CLAUDE_PLUGIN_ROOT is the path the running plugin was LOADED from, so it is the
+ * only authority here; a registry records an intent to install, which is a
+ * different fact and the one that was already wrong. Scope is read off that path
+ * rather than looked up, because a lookup is what failed.
+ *
+ * Returns "unknown" rather than guessing when the variable is absent (tests,
+ * direct invocation) -- an honest unknown beats a plausible wrong scope, which is
+ * what sent him hunting across scopes in the first place.
+ */
+export function resolveInstallScope(
+  pluginRoot: string | undefined = process.env.CLAUDE_PLUGIN_ROOT,
+  home: string = process.env.HOME ?? "",
+  cwd: string = process.cwd(),
+): string {
+  if (!pluginRoot) return "unknown";
+  const norm = (v: string) => v.replace(/\/+$/, "");
+  const root = norm(pluginRoot);
+  if (home && root.startsWith(`${norm(home)}/.claude/plugins/`)) return "user";
+  if (cwd && root.startsWith(`${norm(cwd)}/.claude/plugins/`)) return "project";
+  if (root.includes("/.claude/plugins/")) return "user";
+  return "local";
+}
+
 export function evaluateCodiLiveness(
   state: Partial<CodiState> | null,
   installedVersion: string,
@@ -262,6 +294,7 @@ function buildDefaultState(installedVersion: string): CodiState {
     last_protocol_ts: null,
     last_session_start_ts: now,
     installed_version: installedVersion,
+    install_scope: resolveInstallScope(),
     wildcard: false,
     session_start_ts: now,
     version: installedVersion,
@@ -291,6 +324,7 @@ export function recordUserPrompt(
     wildcard: durableState.wildcard,
     verbosity: durableState.verbosity,
     installed_version: durableState.installed_version,
+    install_scope: resolveInstallScope(),
     session_id: sessionId,
     workspace_root: resolveWorkspaceRoot(input),
     last_user_prompt_ts: now.toISOString(),
@@ -446,6 +480,23 @@ export function buildReminder(
   const unknown = options.liveness?.unknown ?? false;
   const displayVersion =
     options.liveness?.installedVersion ?? state.installed_version ?? state.version ?? "unknown";
+  /**
+   * XOS-456: scope is shown ALWAYS, drift only when the sources disagree.
+   *
+   * "Which version is running?" was unanswerable while four were installed, so
+   * the version alone was never the useful part -- the pair (version, where it
+   * was loaded from) is. A DRIFT marker that fires every turn is worth exactly
+   * what one that never fires is worth, so it is conditional: state.version and
+   * the loaded plugin.json disagreeing is a real event (a reinstall landed and
+   * this session is still bound to the old copy, which cannot rebind) and is the
+   * only thing that earns the word.
+   */
+  const displayScope = state.install_scope ?? resolveInstallScope();
+  const stateVersion = state.version ?? null;
+  const versionDrift =
+    stateVersion && stateVersion !== displayVersion
+      ? ` [DRIFT: session bound to v${stateVersion}, installed is v${displayVersion} — restart to pick it up]`
+      : "";
   const healthLabel = degraded ? "DEGRADED" : unknown ? "UNINITIALIZED" : "ACTIVE";
   const personaLine = state.persona
     ? `${state.persona_icon ?? "🎯"} ${state.persona} (active persona)`
@@ -536,7 +587,7 @@ export function buildReminder(
 
   const lines = [
     "<codi-survival-reminder>",
-    `Co-Dialectic v${displayVersion} is ${healthLabel} (state source: ${stateSourceLabel}, survives compaction).`,
+    `Co-Dialectic v${displayVersion} (${displayScope} scope)${versionDrift} is ${healthLabel} (state source: ${stateSourceLabel}, survives compaction).`,
     "",
     `${nowLine}`,
     `${personaLine}`,
@@ -599,7 +650,7 @@ async function main(): Promise<void> {
   const displayVersion = state.installed_version ?? state.version ?? installedVersion;
   const systemMessage = liveness.degraded
     ? degradationNudge
-    : `Co-Dialectic v${displayVersion} ${liveness.unknown ? "uninitialized for this session" : "active"} · mode=${state.mode}${state.persona ? ` · persona=${state.persona}` : ""} — render status line + apply Protocol 3 tiered sharpening per spec.`;
+    : `Co-Dialectic v${displayVersion} (${resolveInstallScope()} scope) ${liveness.unknown ? "uninitialized for this session" : "active"} · mode=${state.mode}${state.persona ? ` · persona=${state.persona}` : ""} — render status line + apply Protocol 3 tiered sharpening per spec.`;
   emit(additionalContext, systemMessage);
 }
 

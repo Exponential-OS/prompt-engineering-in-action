@@ -675,8 +675,34 @@ that never does.
 Unchanged: verdict semantics, rubric set, persona map, JSON output shape (apart from
 `cross_family` becoming reliably populated). A consumer parsing verdicts needs no change.
 
+### Added — the status line names the version AND the scope it loaded from
+
+`install_scope` did not exist in session state, so no surface could have shown it even in
+principle. It is now derived from `CLAUDE_PLUGIN_ROOT` — the path the running plugin was
+actually loaded from, which outranks any registry, because a registry records an intent to
+install and that is the record that was already wrong:
+
+```
+🏗️ Architecture (Dean) · 94% · Cal: 97% · 🤖 Codi: full · v5.0.0 user · 🔪 brutal
+🏗️ Architecture (Dean) · 94% · Cal: 97% · 🤖 Codi: full · v4.47.6→5.0.0 user DRIFT
+```
+
+`DRIFT` appears ONLY when the session's bound version and the installed one disagree — a
+session cannot rebind a plugin mid-flight, so that is a real, actionable event (restart).
+A marker that fires every turn carries exactly as much information as one that never fires.
+An absent `CLAUDE_PLUGIN_ROOT` reports `unknown` rather than guessing a scope.
+
 ### Fixed
 
+- **The persona icon was being split mid-grapheme, visibly, on every response.**
+  `\p{Extended_Pictographic}` matches one code point, but `🏗️` is two (U+1F3D7 + U+FE0F),
+  as are `✍️` and `⚖️`. The base character became `persona_icon`, `\s*` did not match VS16
+  because it is not whitespace, and the orphan stayed glued to the name — persisting
+  `persona_icon: "🏗"`, `persona: "\uFE0F Architecture (Dean)"` and rendering
+  `🏗 ️ Architecture (Dean)`, with that gap, every turn. Found in a live session file while
+  verifying something unrelated. Now consumes the whole cluster (base + VS16/modifier +
+  ZWJ continuation), with keycap and non-pictographic-symbol branches kept. Pinned by 9
+  tests covering every roster icon; 5 of them fail against the old pattern.
 - Protocol-0 welcome printed a hardcoded `v4.9.0` for 38 releases. The gate checked
   `**Version:**` and was right to pass; the display string was a separate, ungated literal.
 
