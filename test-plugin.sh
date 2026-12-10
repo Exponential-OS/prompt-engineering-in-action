@@ -597,6 +597,53 @@ else
   FIX: it must name skills/jury/scripts/jury_panel.ts and say it is deprecated."
 fi
 
+# G9 — every path in a CI workflow `paths:` filter must exist.
+#
+# Anand asked whether /simplify would catch "stupid leading nowhere errors".
+# It would not, and the reason is structural: /simplify reviews CHANGED code for
+# complexity, while every dead reference found today sat in a file nobody
+# changed, and no complexity reviewer knows whether a path resolves anyway.
+#
+# The worst of them was this, and it is the one this gate covers:
+#   .github/workflows/...-eval.yml   paths: the pre-rename 'skills/judge-panel/**'
+# After the rename that filter matched nothing, so the eval job NEVER FIRED and
+# CI stayed green because nothing ran. A guard that silently stops guarding is
+# strictly worse than no guard: the green checkmark now means less than it did,
+# and nothing announces the change.
+#
+# WHY ONLY `paths:` AND NOT EVERY MENTIONED PATH. I tried the general version
+# first and it reported 33 hits, nearly all false: install.sh paths are install
+# DESTINATIONS that do not exist until it runs, and CI step paths resolve against
+# a `working-directory`. A path's base depends on runtime context a static gate
+# cannot know, and a gate with 33 unverified hits teaches the reader to skip the
+# section -- so it is not shipped. A workflow `paths:` filter is the one case
+# with no ambiguity: GitHub specifies it as repo-root-relative, always.
+# The general dead-reference gate is real and still wanted; it needs per-context
+# base resolution, which is its own piece of work, filed rather than faked.
+g9=""
+for wf in .github/workflows/*.yml .github/workflows/*.yaml; do
+  [ -f "$wf" ] || continue
+  while IFS= read -r ref; do
+    [ -n "$ref" ] || continue
+    probe="${ref%/\*\*}"; probe="${probe%/\*}"
+    [ -e "$probe" ] && continue
+    case "$probe" in *"*"*) continue ;; esac   # inner globs: not statically checkable
+    g9="$g9
+  $wf -> $ref"
+  done <<INNER
+$(awk '/^[[:space:]]*paths(-ignore)?:[[:space:]]*$/{inp=1;next}
+       inp && /^[[:space:]]*-[[:space:]]*/{gsub(/^[[:space:]]*-[[:space:]]*/,"");gsub(/^['"'"'"]|['"'"'"]$/,"");print;next}
+       inp{inp=0}' "$wf")
+INNER
+done
+if [ -z "$g9" ]; then
+  pass "G9 every CI workflow paths: filter resolves to something in the tree"
+else
+  fail "G9 CI path filter(s) matching nothing:$g9
+  FIX: update the filter to the current path. It does not fail loudly -- the job
+  stops firing and CI reports green because nothing ran."
+fi
+
 # G5 — the user-visible version string must equal the gated **Version:** field.
 # A display literal is a second, ungated source of truth; ours drifted 38 releases.
 G5_SKILL="$SKILLS_DIR/co-dialectic/SKILL.md"
