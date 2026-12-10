@@ -458,6 +458,97 @@ fi
 # Summary
 # -----------------------------------------------
 echo ""
+# === 8. XOS-456 regression gates: the four decay classes ===
+echo "=== 8. XOS-456 model-decay gates ==="
+SKILLS_DIR="plugins/co-dialectic/skills"
+
+# A model NAME appears in two forms and the real defect used the second one:
+#   slug    gemini-4-neon-high        (what the CLI accepts)
+#   display "Gemini 3.8 Flash (Low)"  (what judge-panel pinned, and what went stale)
+# A gate that only knows the slug form passes a tree full of dead display pins.
+MODEL_LITERAL="['\"](([Gg]emini|GPT|gpt|[Cc]laude|[Gg]rok)[ -][0-9][^'\"]*)['\"]"
+NOT_COMMENT='^[^:]*:[0-9]+:[[:space:]]*([^ \t*/]|\*[^ ]|/[^/*])'
+
+# G1 — no static model pins, EITHER form, outside comments and tests.
+# slugPrefix 'gemini-' is a family namespace (no version after the dash): allowed.
+g1=$(grep -rhnE "$MODEL_LITERAL" "$SKILLS_DIR"/*/scripts/*.ts 2>/dev/null >/dev/null; \
+     grep -rnE "$MODEL_LITERAL" "$SKILLS_DIR"/*/scripts/*.ts 2>/dev/null \
+     | grep -vE '\.test\.ts:' \
+     | awk -F: '{ body=""; for(i=3;i<=NF;i++) body=body (i>3?":":"") $i;
+                  sub(/^[ \t]+/,"",body);
+                  if (body !~ /^(\*|\/\/|\/\*)/) print }' || true)
+if [ -z "$g1" ]; then
+  pass "G1 no static model pins (slug or display form) in skill scripts"
+else
+  fail "G1 static model pin(s) found — models are DISCOVERED, never pinned:
+$(echo "$g1" | head -6)
+  FIX: delete the literal; resolve via model-capability-detector detectCapabilities().
+  A pin is a value that decays silently: it still looks configured after it dies."
+fi
+
+# G2 — no model-valued expression may fall through to a literal, whatever is on the left.
+# The live defect was ENV_FILE["..."] ?? "Gemini 3.8 Flash (Low)" — an env lookup, not a
+# discovery call, which is why a left-side-anchored gate missed it entirely.
+g2=$(grep -rnE "(\?\?|\|\|)[[:space:]]*$MODEL_LITERAL" "$SKILLS_DIR"/*/scripts/*.ts 2>/dev/null \
+     | grep -vE '\.test\.ts:' \
+     | awk -F: '{ body=""; for(i=3;i<=NF;i++) body=body (i>3?":":"") $i;
+                  sub(/^[ \t]+/,"",body);
+                  if (body !~ /^(\*|\/\/|\/\*)/) print }' || true)
+if [ -z "$g2" ]; then
+  pass "G2 no model expression falls through to a literal"
+else
+  fail "G2 fail-open tail — a model that defaults to a literal cannot report its own death:
+$(echo "$g2" | head -6)
+  FIX: return a named error naming the rejected value AND the live alternatives."
+fi
+
+# G3 — reachability must assert an ANSWER. `command -v` returns 0 for a Paradev shim
+# whose entire job is to report the tool missing.
+g3=$(grep -rnE "command -v [a-z]+ (>|&&|\|\|).*(reachable|available|present|ok)" \
+       "$SKILLS_DIR"/*/scripts/*.ts 2>/dev/null | grep -vE '\.test\.ts:' || true)
+if [ -z "$g3" ]; then
+  pass "G3 reachability asserts a CLI answer, not mere existence"
+else
+  fail "G3 existence used as reachability:
+$(echo "$g3" | head -5)
+  FIX: round-trip the CLI and assert its OUTPUT. exit 0 from a shim proves nothing."
+fi
+
+# G4 — the catalog must not advertise a plugin that is not in the tree.
+g4=""
+for p in $(python3 -c "
+import json,sys
+d=json.load(open('.claude-plugin/marketplace.json'))
+for x in d.get('plugins',[]):
+    s=x.get('source') or ''
+    print((x.get('name') or '')+'|'+(s if isinstance(s,str) else ''))
+" 2>/dev/null); do
+  nm="${p%%|*}"; src="${p##*|}"
+  [ -z "$nm" ] && continue
+  path="${src#./}"; [ -z "$path" ] && path="plugins/$nm"
+  [ -d "$path" ] || g4="$g4
+  $nm -> $path (absent)"
+done
+if [ -z "$g4" ]; then
+  pass "G4 every catalog plugin exists in the tree"
+else
+  fail "G4 catalog advertises absent plugin(s):$g4
+  FIX: remove the entry or vendor the plugin. An install that resolves to nothing
+  looks identical to an install that worked."
+fi
+
+# G5 — the user-visible version string must equal the gated **Version:** field.
+# A display literal is a second, ungated source of truth; ours drifted 38 releases.
+G5_SKILL="$SKILLS_DIR/co-dialectic/SKILL.md"
+G5_FIELD=$(grep '^\*\*Version:\*\*' "$G5_SKILL" | head -1 | awk '{print $2}')
+G5_SHOWN=$(grep -oE 'Co-Dialectic v[0-9]+\.[0-9]+\.[0-9]+' "$G5_SKILL" | head -1 | sed 's/.*v//')
+if [ "$G5_FIELD" = "$G5_SHOWN" ]; then
+  pass "G5 welcome string ($G5_SHOWN) matches **Version:** ($G5_FIELD)"
+else
+  fail "G5 welcome string v$G5_SHOWN != **Version:** $G5_FIELD
+  FIX: the string the USER reads is the one that must be right. Update both."
+fi
+
 echo "========================================="
 echo "  PASS: $PASS  |  FAIL: $FAIL  |  WARN: $WARN"
 echo "========================================="
