@@ -691,6 +691,40 @@ else
   install prints success."
 fi
 
+# G11 — every test file in the plugin must be reachable by `test:all`.
+#
+# test:all globbed ./skills/jury/scripts/*.test.ts -- one skill, by NAME. The
+# detector shipped 19 tests that CI therefore NEVER RAN, and CI stayed green,
+# because a test that does not run cannot fail. Same shape as G10: a per-item
+# list standing in for "all of them". Fixed generatively (skills/*/scripts) so
+# the next skill needs no edit; this gate holds the property, not the spelling.
+#
+# No `while read ... <<HEREDOC` here. The first version used one and HUNG the
+# whole suite waiting on stdin -- which, fittingly, looked exactly like a slow
+# test rather than a broken one.
+g11=""
+TESTALL=$(python3 -c "import json; print(json.load(open('plugins/co-dialectic/package.json'))['scripts'].get('test:all',''))" 2>/dev/null || true)
+TESTGLOBS=""
+for tok in $TESTALL; do
+  case "$tok" in ./*) TESTGLOBS="$TESTGLOBS ${tok#./}" ;; esac
+done
+for tf in $(git ls-files 'plugins/co-dialectic/*.test.ts' 'plugins/co-dialectic/**/*.test.ts' 2>/dev/null | sort -u); do
+  rel="${tf#plugins/co-dialectic/}"
+  covered=no
+  for pat in $TESTGLOBS; do
+    case "$rel" in $pat) covered=yes; break ;; esac
+  done
+  [ "$covered" = yes ] || g11="$g11
+  $rel"
+done
+if [ -z "$g11" ]; then
+  pass "G11 every plugin test file is reachable by test:all"
+else
+  fail "G11 test file(s) CI never runs:$g11
+  FIX: widen the test:all glob. A test that does not run cannot fail, so CI
+  reports green on exactly the code nobody checked."
+fi
+
 # G5 — the user-visible version string must equal the gated **Version:** field.
 # A display literal is a second, ungated source of truth; ours drifted 38 releases.
 G5_SKILL="$SKILLS_DIR/co-dialectic/SKILL.md"

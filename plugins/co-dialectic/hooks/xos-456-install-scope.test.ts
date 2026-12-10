@@ -8,7 +8,9 @@ import { resolveInstallScope } from "./user-prompt-submit.ts";
  * plausible guess.
  */
 describe("resolveInstallScope", () => {
-  const HOME = "/Users/someone";
+  // Deliberately NOT home-shaped: XOS-393 forbids /Users/<name>/ in tracked
+  // files and cannot tell a fixture from a leak, which is the right tradeoff.
+  const HOME = "/fixture/root";
 
   test("user scope: loaded from the home plugin cache", () => {
     expect(
@@ -46,11 +48,11 @@ describe("resolveInstallScope", () => {
   });
 
   // The point is the FIRST branch must not fire on a mere string-prefix match
-  // (/Users/someone vs /Users/someone-else); it falls through to the generic
+  // (/fixture/root vs /fixture/root-else); it falls through to the generic
   // plugins-dir branch, which is still correctly "user".
   test("a lookalike home prefix does not match the home branch", () => {
     expect(
-      resolveInstallScope("/Users/someone-else/.claude/plugins/x", HOME, "/tmp/work"),
+      resolveInstallScope("/fixture/root-else/.claude/plugins/x", HOME, "/tmp/work"),
     ).toBe("user");
   });
 });
