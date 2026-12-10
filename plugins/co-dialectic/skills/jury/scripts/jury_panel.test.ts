@@ -13,7 +13,7 @@ import {
   EXIT_NOT_REVIEWED,
   type JurorResult,
   type Verdict,
-} from "./judge_panel.ts";
+} from "./jury_panel.ts";
 
 function juror(
   family: string,

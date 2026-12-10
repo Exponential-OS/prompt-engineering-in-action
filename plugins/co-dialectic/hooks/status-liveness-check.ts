@@ -227,8 +227,30 @@ export function parseRenderedHeader(message: string): RenderedHeader {
   };
 }
 
+/**
+ * XOS-456: split the persona lead on a GRAPHEME, not a code point.
+ *
+ * `\p{Extended_Pictographic}` matches one code point. Half this roster's icons
+ * are two: 🏗️ is U+1F3D7 + U+FE0F (VS16), and so are ✍️ ⚖️ 🎞️. The old pattern
+ * took the base char as the icon, `\s*` did not match VS16 because it is not
+ * whitespace, and `(.+)` captured the orphan -- persisting
+ *   persona_icon: "🏗"   persona: "\uFE0F Architecture (Dean)"
+ * which the reminder then rendered as "🏗 ️ Architecture (Dean)", with the gap,
+ * on every single turn. Found 2026-12-10 in a live session file while verifying
+ * something else; it had been shipping that way, visible on every response.
+ *
+ * So consume the whole cluster: base pictographic, an optional VS16 or skin-tone
+ * modifier, then any ZWJ-joined continuation (👨‍💻). Keycap sequences (3️⃣) take
+ * the leading-digit branch. `\p{S}` stays last for non-pictographic symbol icons.
+ */
+const EMOJI_ATOM = "\\p{Extended_Pictographic}(?:\\uFE0F|\\p{Emoji_Modifier})?";
+const PERSONA_LEAD = new RegExp(
+  `^((?:${EMOJI_ATOM}(?:\\u200D${EMOJI_ATOM})*|[0-9#*]\\uFE0F?\\u20E3|\\p{S}))\\s*(.+)$`,
+  "u",
+);
+
 function parsePersonaLead(lead: string): { persona: string | null; personaIcon: string | null } {
-  const match = lead.match(/^((?:\p{Extended_Pictographic}|\p{S}))\s*(.+)$/u);
+  const match = lead.match(PERSONA_LEAD);
   if (!match) return { persona: lead, personaIcon: null };
   return {
     persona: match[2].trim() || null,

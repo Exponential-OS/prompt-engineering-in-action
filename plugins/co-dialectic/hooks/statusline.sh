@@ -132,14 +132,15 @@ if command -v jq >/dev/null 2>&1; then
     (.version // "_"),
     (.last_session_start_ts // "_"),
     (.last_protocol_ts // "_"),
-    (.last_user_prompt_ts // "_")
+    (.last_user_prompt_ts // "_"),
+    (.install_scope // "_")
   ] | @tsv' "$STATE_PATH" 2>/dev/null) || {
     echo "🧠 Co-Dialectic active"
     exit 0
   }
-  IFS=$'\t' read -r ACTIVE MODE PERSONA PERSONA_ICON LAST_SCORE LAST_CAL HONESTY WILDCARD INSTALLED_VERSION STATE_VERSION LAST_SESSION_START_TS LAST_PROTOCOL_TS LAST_USER_PROMPT_TS <<< "$STATE_FIELDS"
+  IFS=$'\t' read -r ACTIVE MODE PERSONA PERSONA_ICON LAST_SCORE LAST_CAL HONESTY WILDCARD INSTALLED_VERSION STATE_VERSION LAST_SESSION_START_TS LAST_PROTOCOL_TS LAST_USER_PROMPT_TS INSTALL_SCOPE <<< "$STATE_FIELDS"
 elif command -v python3 >/dev/null 2>&1; then
-  IFS=$'\t' read -r ACTIVE MODE PERSONA PERSONA_ICON LAST_SCORE LAST_CAL HONESTY WILDCARD INSTALLED_VERSION STATE_VERSION LAST_SESSION_START_TS LAST_PROTOCOL_TS LAST_USER_PROMPT_TS < <(STATE_PATH="$STATE_PATH" python3 - <<'PYEOF'
+  IFS=$'\t' read -r ACTIVE MODE PERSONA PERSONA_ICON LAST_SCORE LAST_CAL HONESTY WILDCARD INSTALLED_VERSION STATE_VERSION LAST_SESSION_START_TS LAST_PROTOCOL_TS LAST_USER_PROMPT_TS INSTALL_SCOPE < <(STATE_PATH="$STATE_PATH" python3 - <<'PYEOF'
 import json
 import os
 try:
@@ -159,6 +160,8 @@ try:
         d.get('last_session_start_ts') or '_',
         d.get('last_protocol_ts') or '_',
         d.get('last_user_prompt_ts') or '_',
+
+        d.get('install_scope') or '_',
     ]
     print('\t'.join(str(v) for v in fields))
 except Exception:
@@ -182,6 +185,7 @@ fi
 [ "$LAST_SESSION_START_TS" = "_" ] && LAST_SESSION_START_TS=""
 [ "$LAST_PROTOCOL_TS" = "_" ] && LAST_PROTOCOL_TS=""
 [ "$LAST_USER_PROMPT_TS" = "_" ] && LAST_USER_PROMPT_TS=""
+[ "$INSTALL_SCOPE" = "_" ] && INSTALL_SCOPE="unknown"
 
 NOW_EPOCH=$(date -u +%s)
 SESSION_EPOCH=$(iso_to_epoch "$LAST_SESSION_START_TS")
@@ -234,7 +238,7 @@ if [ "$ACTIVE" != "_" ] && [ "$ACTIVE" != "true" ] && [ "$ACTIVE" != "True" ]; t
 fi
 
 if [ "$INACTIVE" = "true" ] || [ "$STALE" = "true" ]; then
-  echo "⚠ Codi DEGRADED · v${INSTALLED_VERSION} · protocols stale — type 'codi on' to re-activate"
+  echo "⚠ Codi DEGRADED · v${INSTALLED_VERSION} (${INSTALL_SCOPE}) · protocols stale — type 'codi on' to re-activate"
   exit 0
 fi
 
@@ -260,6 +264,19 @@ fi
 
 # Codi Agents tier
 PARTS+=("🤖 Codi: full")
+
+# XOS-456: version + the scope it was LOADED from, always, both paths.
+# Four versions sat in the user cache while the registry named a fifth; the
+# version alone never answered "what is running". DRIFT appears only when the
+# session's bound version and the installed one actually disagree -- a marker
+# that fires every turn carries no information.
+if [ -n "$INSTALLED_VERSION" ] && [ "$INSTALLED_VERSION" != "unknown" ]; then
+  if [ -n "$STATE_VERSION" ] && [ "$STATE_VERSION" != "$INSTALLED_VERSION" ]; then
+    PARTS+=("v${STATE_VERSION}→${INSTALLED_VERSION} ${INSTALL_SCOPE} DRIFT")
+  else
+    PARTS+=("v${INSTALLED_VERSION} ${INSTALL_SCOPE}")
+  fi
+fi
 
 # Mode (always show if not drive)
 if [ "$MODE" != "drive" ]; then

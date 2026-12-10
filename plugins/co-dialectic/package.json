@@ -6,7 +6,7 @@
   "type": "module",
   "scripts": {
     "test": "bun test ./tests/test_brain_kernel_bootstrap.ts",
-    "test:all": "bun test ./hooks/*.test.ts ./skills/judge-panel/scripts/*.test.ts ./tests/*.test.ts ./tests/test_*.ts --isolate --parallel=1 --timeout=5000"
+    "test:all": "bun test ./hooks/*.test.ts ./skills/*/scripts/*.test.ts ./tests/*.test.ts ./tests/test_*.ts --isolate --parallel=1 --timeout=5000"
   },
   "devDependencies": {
     "@types/bun": "latest"

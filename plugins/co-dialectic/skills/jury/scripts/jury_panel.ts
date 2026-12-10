@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * judge_panel.ts — Judge-panel cascade-then-jury harness (OAuth local-CLI edition).
+ * jury_panel.ts — jury cascade-then-jury harness (OAuth local-CLI edition).
  *
  * Small-fish first: ≥2 cross-family cheap judges in parallel.
  * Escalate to one big-fish cross-family tiebreaker on disagreement or low confidence.
@@ -29,9 +29,9 @@
  * Reads model pins from $CO_DIALECTIC_ENV (default: ~/.co-dialectic/.env).
  *
  * Usage:
- *     bun run judge_panel.ts --rubric hallucination --artifact "..."
- *     bun run judge_panel.ts --rubric hallucination --artifact-file ./artifact.txt
- *     bun run judge_panel.ts --rubric custom --rubric-text "..." --artifact "..."
+ *     bun run jury_panel.ts --rubric hallucination --artifact "..."
+ *     bun run jury_panel.ts --rubric hallucination --artifact-file ./artifact.txt
+ *     bun run jury_panel.ts --rubric custom --rubric-text "..." --artifact "..."
  *
  * Output: single JSON object on stdout. Errors on stderr.
  */
@@ -44,6 +44,10 @@ import {
 } from "fs";
 import { homedir, tmpdir } from "os";
 import { join } from "path";
+import {
+  detectCapabilities,
+  type Lane,
+} from "../../model-capability-detector/scripts/detector.ts";
 
 const VERSION = "3.4.0";
 
@@ -144,12 +148,20 @@ function loadEnv(path: string): Record<string, string> {
 
 const ENV_FILE = loadEnv(CYBORG_ENV);
 
-// XOS-335: `Gemini 3.5 Flash (Low)` no longer exists in agy's lineup. agy
-// enumerates its models on a bad --model, so a stale pin here is recoverable in
-// one command -- see geminiModelRemediation() below, which turns that dump into
-// the line to run. Verified against agy's live list 2026-10-26.
-const SMALL_GEMINI =
-  ENV_FILE["GEMINI_CLI_DEFAULT_MODEL"] ?? "Gemini 3.8 Flash (Low)";
+// Cache the promise so concurrent judges share discovery, including failures.
+let googleLanePromise: Promise<Lane> | undefined;
+async function googleLane(): Promise<Lane> {
+  return googleLanePromise ??= (async () => {
+    const report = await detectCapabilities();
+    const lane = report.lanes.find((candidate) => candidate.family === "google");
+    if (!lane) throw new Error("Capability report is missing the google lane");
+    if (!lane.reachable) {
+      if (!lane.error) throw new Error("Unreachable google lane has no detection error");
+      throw Object.assign(new Error(lane.error.message), lane.error);
+    }
+    return lane;
+  })();
+}
 
 /**
  * ⛔ XOS-335: this pinned `gpt-5.4`, and a ChatGPT-account Codex now answers
@@ -175,16 +187,10 @@ const BIG_OPENAI = ENV_FILE["OPENAI_BIG_JUDGE_MODEL"] ?? OPENAI_OAUTH_DEFAULT;
 
 /** Label for an unpinned lane, until codex reports what it actually used. */
 export const CODEX_ACCOUNT_DEFAULT = "codex-account-default";
-// XOS-335: was `Gemini 3.1 Pro (High)`, which agy rejects outright -- so the
-// TIEBREAKER lane, the one that decides a split panel, was dead too.
-const BIG_GEMINI =
-  ENV_FILE["GEMINI_CLI_PREMIUM_MODEL"] ?? "Gemini 4 Argon (High)";
-
-// Default tiebreaker: Gemini Pro — cross-family + cross-tier vs. the small-fish panel.
+// Explicit tiebreaker overrides win; otherwise discover the capable tier on demand.
 const DEFAULT_TIEBREAKER =
   ENV_FILE["JUDGE_PANEL_DEFAULT_TIEBREAKER"] ??
-  process.env.JUDGE_PANEL_DEFAULT_TIEBREAKER ??
-  BIG_GEMINI;
+  process.env.JUDGE_PANEL_DEFAULT_TIEBREAKER;
 
 const CONFIDENCE_THRESHOLD = parseInt(
   ENV_FILE["JUDGE_PANEL_CONF_THRESHOLD"] ?? "80",
@@ -207,10 +213,10 @@ interface PricingEntry {
   out: number;
 }
 const PRICING: Record<string, PricingEntry> = {
-  [SMALL_GEMINI]: { in: 0.3, out: 2.5 },
-  [SMALL_OPENAI]: { in: 0.05, out: 0.4 },
-  [BIG_OPENAI]: { in: 1.25, out: 10.0 },
-  [BIG_GEMINI]: { in: 1.25, out: 10.0 },
+  "google:cheapest": { in: 0.3, out: 2.5 },
+  "openai:cheapest": { in: 0.05, out: 0.4 },
+  "openai:mostCapable": { in: 1.25, out: 10.0 },
+  "google:mostCapable": { in: 1.25, out: 10.0 },
 };
 
 // ─── Rubrics ────────────────────────────────────────────────────────────────
@@ -543,7 +549,7 @@ function ensureCli(
     family,
     ["CLI_NOT_INSTALLED"],
     `\`${binName}\` not on PATH — install + authenticate the OAuth CLI, ` +
-      "See judge_panel.ts docstring for setup.",
+      "See jury_panel.ts docstring for setup.",
   );
 }
 
@@ -601,7 +607,11 @@ function envWithoutKeys(removeKeys: string[]): Record<string, string | undefined
   return out;
 }
 
-async function runGemini(model: string, prompt: string): Promise<JurorResult> {
+async function runGemini(
+  model: string,
+  prompt: string,
+  modelArgs: string[] = ["--model", model],
+): Promise<JurorResult> {
   if (!cliInstalled(AGY_BIN)) {
     return ensureCli(AGY_BIN, "google", model) as JurorResult;
   }
@@ -618,8 +628,7 @@ async function runGemini(model: string, prompt: string): Promise<JurorResult> {
     result = await spawnWithTimeout(
       [
         AGY_BIN,
-        "--model",
-        model,
+        ...modelArgs,
         "--dangerously-skip-permissions",
         "--sandbox",
         "--print-timeout",
@@ -856,7 +865,7 @@ const REAL_VERDICTS: Verdict[] = ["pass", "fail", "uncertain"];
  *
  * XOS-207 built that flag. It put the signal in the JSON and left the exit code
  * alone, so the only callers protected by it were the ones that parse the JSON.
- * Any `judge_panel.ts … && merge` saw a clean exit and merged unreviewed code.
+ * Any `jury_panel.ts … && merge` saw a clean exit and merged unreviewed code.
  * "I checked nothing" and "I checked and approved" were the same signal.
  *
  * A verdict of `fail` is deliberately still 0: that is the gate WORKING, the
@@ -1029,27 +1038,51 @@ function aggregate(small: JurorResult[]): AggregateResult {
   return { agreement: "disagree", confidenceTier: "n/a", escalate: true };
 }
 
+async function runGoogleJudge(
+  prompt: string,
+  tier: "cheapest" | "mostCapable",
+  override?: string,
+): Promise<JurorResult> {
+  try {
+    const lane = await googleLane();
+    const model = override ?? lane[tier];
+    if (!model) throw new Error(`Google lane is missing its ${tier} model`);
+    const modelArgs = model === lane[tier] ? lane.modelArgs?.[tier] : undefined;
+    return runGemini(model, prompt, modelArgs);
+  } catch (error: unknown) {
+    const problem = error instanceof Error ? error : new Error(String(error));
+    const remediation = "remediation" in problem ? String(problem.remediation) : "";
+    return newJurorError(
+      // No model was dispatched when discovery failed.
+      override === undefined ? "" : override,
+      "google",
+      [problem.name],
+      [problem.message, remediation].filter(Boolean).join("\n"),
+    );
+  }
+}
+
 async function runSmallPanel(prompt: string): Promise<JurorResult[]> {
   return Promise.all([
-    runGemini(SMALL_GEMINI, prompt),
+    runGoogleJudge(prompt, "cheapest"),
     runCodex(SMALL_OPENAI, prompt),
   ]);
 }
 
 async function runTiebreaker(
   prompt: string,
-  tiebreakerModel: string,
+  tiebreakerModel?: string,
 ): Promise<JurorResult> {
-  if (tiebreakerModel.toLowerCase().startsWith("gemini")) {
-    return runGemini(tiebreakerModel, prompt);
+  if (tiebreakerModel === undefined || tiebreakerModel.toLowerCase().startsWith("gemini")) {
+    return runGoogleJudge(prompt, "mostCapable", tiebreakerModel);
   }
   return runCodex(tiebreakerModel, prompt);
 }
 
-function estimateCost(jurors: JurorResult[]): number {
+function estimateCost(jurors: JurorResult[], tier: "cheapest" | "mostCapable"): number {
   let total = 0.0;
   for (const j of jurors) {
-    const p = PRICING[j.model];
+    const p = PRICING[`${j.family}:${tier}`];
     if (!p) continue;
     total += (j.tokens_in / 1_000_000) * p.in;
     total += (j.tokens_out / 1_000_000) * p.out;
@@ -1111,11 +1144,11 @@ async function runCascade(
   );
 
   // Cost estimate vs naive parallel jury (3× big-fish run on same artifact)
-  const jurorsFired = jurorsForFlags;
-  const costActual = estimateCost(jurorsFired);
+  const costActual = estimateCost(small, "cheapest") +
+    (big ? estimateCost([big], "mostCapable") : 0);
   const naiveTokensIn = estimateTokens(prompt);
   const naiveTokensOut = 64;
-  const bigPrice = PRICING[BIG_OPENAI] ?? { in: 1.25, out: 10.0 };
+  const bigPrice = PRICING["openai:mostCapable"] ?? { in: 1.25, out: 10.0 };
   const costNaive =
     3 *
     ((naiveTokensIn / 1_000_000) * bigPrice.in +
@@ -1147,8 +1180,8 @@ async function runCascade(
 
 function printUsageError(msg: string): never {
   process.stderr.write(
-    `judge_panel.ts: ${msg}\n\n` +
-      "Usage: bun run judge_panel.ts --rubric <slug> (--artifact <text> | --artifact-file <path>)\n" +
+    `jury_panel.ts: ${msg}\n\n` +
+      "Usage: bun run jury_panel.ts --rubric <slug> (--artifact <text> | --artifact-file <path>)\n" +
       "                                  [--rubric-text <text>] [--tiebreaker <model>]\n" +
       "                                  [--persona <name(s)>]\n" +
       "                                  [--silent]\n" +

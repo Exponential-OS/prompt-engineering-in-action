@@ -98,7 +98,7 @@ scoring rubric here — `judge-panel` owns it.
 **Invocation:**
 
 ```
-bun run plugins/co-dialectic/skills/judge-panel/scripts/judge_panel.ts \
+bun run plugins/co-dialectic/skills/jury/scripts/jury_panel.ts \
   --rubric hallucination \
   --artifact-file /tmp/last_response.txt \
   --silent

@@ -29,7 +29,7 @@ When first activated in a new chat, orient the user with a clean, scannable welc
 
 - **First reply only (also fires on post-compaction re-init):**
 
-> **Co-Dialectic v4.9.0 active.**
+> **Co-Dialectic v5.0.0 active.**
 > Sharper prompts. Grounded answers. Smarter cost routing — all automatic.
 >
 > **What's running on every message:**
@@ -500,7 +500,7 @@ The classifier is the LLM itself (Claude reasoning, not regex). Internal tiers T
 T3 cross-family cascade runs through the fish-swarm dispatcher (same judge-panel harness, rubric `spec-coherence` for architectural docs or `hallucination` for factual artifacts — caller picks based on artifact shape). The FAIL-HARD contract from fish-swarm applies: if zero fish are reachable when T3 auto-verify fires, the response is BLOCKED and the fish-school remediation block is shown. The agent does NOT silently absorb the T3 gate into its own context (same-model self-review is a closed loop — the whole point of T3 is cross-family).
 
 ```
-bun run plugins/co-dialectic/skills/judge-panel/scripts/judge_panel.ts \
+bun run plugins/co-dialectic/skills/jury/scripts/jury_panel.ts \
   --rubric <spec-coherence|hallucination> \
   --artifact-file /tmp/last_t3_artifact.txt \
   --silent
@@ -732,7 +732,7 @@ If you cannot access URLs, the core protocols above are fully functional standal
 ---
 
 ## About Co-Dialectic
-**Version:** 4.47.6
+**Version:** 5.0.0
 **Repository:** https://github.com/Exponential-OS/prompt-engineering-in-action
 **Install:** `/plugin marketplace add Exponential-OS/agent-marketplace` then `/plugin install co-dialectic@xos`
 **License:** AGPL-3.0

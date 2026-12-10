@@ -199,7 +199,7 @@ If you are building an agent runtime and want to be Co-Dialectic-compliant, impl
 
 1. **Accept SKILL.md files with YAML frontmatter.** The `name`, `description`, `metadata.version`, and `metadata.author` fields are stable. Trigger phrases live in the description.
 2. **Honor the `### BEGIN CO-DIALECTIC ###` / `### END CO-DIALECTIC ###` markers.** These are the delimiter pattern that lets a co-dialectic block live safely inside a rules file that other systems also write to.
-3. **Implement `judge_panel.py` or an equivalent.** Two cross-family judges in parallel; confidence-routed escalation to one cross-family tiebreaker; single-JSON-object stdout. The 250-line reference implementation is in `plugins/co-dialectic/skills/judge-panel/scripts/judge_panel.py` — stdlib-only Python; no pip dependencies.
+3. **Implement an equivalent of `jury_panel.ts`.** Two cross-family judges in parallel; confidence-routed escalation to one cross-family tiebreaker; single-JSON-object stdout. The reference implementation is `plugins/co-dialectic/skills/jury/scripts/jury_panel.ts` (TypeScript/Bun). A stdlib-only Python port was described here previously but is not shipped — the path this sentence used to give held no file, which a reader could only discover by trying it.
 4. **Emit synthesized beacons, not raw content.** (Spec in `BASE-PLUGINS-V3.md` plugin #5 — aspirational for v3.2.0, required for v4.0 compliance.) Raw prompts, raw responses, and raw conversation traces never leave the user's device. Synthesized metrics (learning curves, retry rates, hallucination rates by topic, judge-agreement rates) do.
 5. **Preserve the status-line shape.** `{icon} {domain} ({name}) · {X}% · Cal: {Y}% | 🛡️ {JudgeMode} · {HallIndicator} · {DriveMode} · {Tone}`. Progressive disclosure — show only what's changed or is relevant.
 6. **Follow the observer pattern.** Co-Dialectic *observes, suggests, scores*. It does not modify user input without consent. The SuperWhisper lesson: users reject tools that modify input silently. Every modification gets `y/n/e`.
@@ -217,7 +217,7 @@ Any runtime that exposes these six surfaces can claim "Co-Dialectic-compatible."
 | `plugins/co-dialectic/skills/calibration-auditor/SKILL.md` | Flattery scanner |
 | `plugins/co-dialectic/skills/hallucination-detector/SKILL.md` | Risk-domain classifier + post-flight scoring hook |
 | `plugins/co-dialectic/skills/judge-panel/SKILL.md` | Cascade-then-jury protocol spec |
-| `plugins/co-dialectic/skills/judge-panel/scripts/judge_panel.py` | Reference cascade implementation (stdlib Python) |
+| `plugins/co-dialectic/skills/jury/scripts/jury_panel.ts` | Reference cascade implementation (TypeScript/Bun) |
 | `plugins/co-dialectic/skills/unknown-unknown/SKILL.md` | Rumsfeld-Matrix adjacency surfacer |
 | `plugins/co-dialectic/skills/waky-waky/SKILL.md` | Session-resurrection loader |
 | `plugins/co-dialectic/tests/corpus/*.json` | 8-case seeded-flaw corpus |

@@ -433,7 +433,11 @@ describe("UserPromptSubmit deterministic self-resurrection (XOS-141)", () => {
     const payload = runUserPromptSubmit(home, workspace);
     const context = payload.hookSpecificOutput.additionalContext;
 
-    expect(context).toContain("Co-Dialectic v4.26.0 is DEGRADED");
+    // XOS-456: the banner now names the scope the plugin was LOADED from, beside
+    // the version, because four versions at three scopes made the version alone
+    // unable to answer "what is running". No CLAUDE_PLUGIN_ROOT in tests, so the
+    // honest answer is "unknown" rather than a guessed scope.
+    expect(context).toContain("Co-Dialectic v4.26.0 (unknown scope) is DEGRADED");
     expect(context).toContain("⚠ CODI DEGRADED");
     expect(context).toContain("score/cal hidden");
     expect(context).not.toContain("Last response: 98%");
