@@ -581,6 +581,105 @@ Co-dialectic plugin: 83 BLOCK hits to 0. Anand-as-author attribution exempted vi
 
 ---
 
+## [5.0.0] - 2026-12-10 - model & capability detection replaces every static pin; judge-panel becomes jury (XOS-456)
+
+**BREAKING.** Four distinct breaks, each able to fail a caller. Migration below.
+
+### Why a major
+
+Every Gemini model pin in this stack predated the live lineup, and the decay was SILENT — the pin
+still looked like a value, the lane still looked configured, and the panel still returned a
+verdict. Measured 2026-12-10:
+
+```
+agy models (live)   gemini-4-{neon,carbon,hydrogen}-{low,medium,high,xhigh}
+                    gemini-pro-orchestrator{,-neon,-argon} · claude-{opus,sonnet}-5-5-*
+jury resolved       gemini-3.1-flash-lite-preview   -> agy: "invalid model selection"
+judge-panel config  "Gemini 3.8 Flash (Low)"        -> absent from the lineup
+```
+
+The root cause was not the pin. `resolveModels` already intended discovery to win — its own
+comment said *"a stale env pin must never beat the discovered latest"* — but discovery FAILED
+SILENTLY: the parser required `/Gemini ([\d.]+) (Flash|Pro)/`, today's lineup contains zero
+"Flash" rows, so it returned null, and the `?? env ?? ENV_FILE ?? FALLBACK` chain guaranteed
+something plausible came out anyway. **A chain that always produces an answer cannot report that
+it failed.**
+
+And most of what broke was CAPABILITY, not model staleness — three of four faults were
+assumptions about what a CLI can do:
+
+| assumption | reality |
+| -- | -- |
+| the binary exists, so it answers | `~/.superset/bin/gemini` exits 127: "not found in PATH" |
+| every CLI can list its models | `codex` has no `models` subcommand at all |
+| any plausible slug is usable | `agy` rejects anything outside its lineup |
+
+### Added — `model-capability-detector`
+
+One skill owns model resolution for every panel. **No static model pins anywhere**: no constant,
+no `??` tail, no last-resort default. An unresolvable family is a named error.
+
+- **Reachability means the CLI ANSWERS.** `command -v` returns 0 for a shim whose only job is to
+  report the tool missing; availability is now a round-trip whose output is asserted.
+- **Discovery strategy is per-family**, because the CLIs do not agree on one. `list` for `agy`
+  (`agy models`, filter by slug prefix, rank positionally); `account-default` for `codex` (pass no
+  `-m`, read the model back from its run preamble). The second is the stronger no-pin form —
+  nothing can go stale because nothing is chosen.
+- **Selection is positional, never by product name.** Matching `Flash|Pro` is what broke; matching
+  `Neon|Carbon` would break identically next generation.
+- **Proxied models excluded, as correctness not preference.** `agy` serves `claude-*`; our
+  artifact authors are Claude, so a "google" lane running a Claude model crosses no
+  training-distribution boundary and the cascade would report cross-family while being
+  same-family.
+- **The env var is a validated operator override, not a fallback** — honored when the model is
+  live (even if older; naming a model is intent), named error when absent, discovery when unset.
+- **Config write-back**, and the cache is never an authority: stale cache + unavailable discovery
+  is a named error, never the cached value. A cache that can answer when the source cannot is a
+  static pin wearing a timestamp.
+
+### Changed — capability gradient instead of an install-time assumption
+
+| families reachable | behavior |
+| -- | -- |
+| 2+ | full cascade |
+| exactly 1 | degraded, with the DOWN lane named — useful, never reported as cross-family |
+| 0 | named error with per-family remediation |
+
+This is why the panel no longer needs multiple models present at install: one CLI is a usable
+install, two is the full product, zero fails loudly. The original reason `judge-panel` and `jury`
+were split was that multi-model requirements complicated install. Detection removes that reason.
+
+### Changed — the status line names the RUNNING version and its loaded scope
+
+The registry was not merely under-displayed, it was contradictory:
+
+```
+co-dialectic  registry 4.47.5@user + 4.47.5@project · disk 4.47.0/4.47.4/4.47.5/4.47.6
+              RUNNING  4.47.6 — present in NO registry entry
+```
+
+The version that governs behavior now comes from session state (the only authority — a plugin
+binds at session start and never rebinds) and appears in the status line with its scope. A `DRIFT`
+marker appears ONLY when sources disagree; a warning that always fires is worth the same as one
+that never does.
+
+### BREAKING — migration
+
+| break | migration |
+| -- | -- |
+| skill `judge-panel` renamed `jury` | `codi:judge-panel` forwards for one minor and prints the new name. A rename without forwarding is how a CLI loses trust. |
+| `jury@xos` catalog entry retired | `claude plugin install co-dialectic@xos` — one install now carries jury, the detector and the other nine skills. Removed in the same push that publishes 5.0.0, so there is never a window where both resolve and drift. |
+| duplicate jury sources deleted | `xos/plugins/cross/jury` and `codi/plugins/jury` had FORKED (1327 vs 1341 lines). The fork line turned out to be the extraction seam: each side had grown exactly the half it needed, so nothing was lost. |
+| static model pins removed | A caller that "worked" by silently judging with an unverified model now fails named. **That is the fix, not a regression** — but it will read as one to anyone who never knew which model was judging, which is everyone. |
+
+Unchanged: verdict semantics, rubric set, persona map, JSON output shape (apart from
+`cross_family` becoming reliably populated). A consumer parsing verdicts needs no change.
+
+### Fixed
+
+- Protocol-0 welcome printed a hardcoded `v4.9.0` for 38 releases. The gate checked
+  `**Version:**` and was right to pass; the display string was a separate, ungated literal.
+
 ## [4.47.6] - 2026-11-23
 
 ### Fixed — codi state had three read paths; two of them were not real sources (XOS-443)
