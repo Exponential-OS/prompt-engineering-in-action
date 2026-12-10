@@ -644,6 +644,53 @@ else
   stops firing and CI reports green because nothing ran."
 fi
 
+# G10 — install.sh must install every skill the plugin ships, and fetch every
+# file those skills ship.
+#
+# PLUGIN_SKILLS carried 8 of 13 skills. Its comment said "Append a new skill name
+# here when a new skill is added to the plugin" -- a prose instruction to a future
+# reader, and five skills had been added without it: forage, jury,
+# model-capability-detector, onboarding, teachme. Standalone installs silently
+# delivered a subset, and nothing anywhere said so.
+#
+# fetch_skill_extras had arms for 2 of the 5 skills that ship non-SKILL.md files,
+# so even co-dialectic's own SKILL-lite.md was never fetched.
+g10=""
+EXTRAS_ARMS=$(grep -oE '^        [a-z-]+\)' install.sh | tr -d ' )')
+for d in "$SKILLS_DIR"/*/; do
+  n=$(basename "$d")
+  grep -qE "^[[:space:]]*\"$n\"$" install.sh || g10="$g10
+  skill '$n' exists but is absent from PLUGIN_SKILLS (never installed)"
+  # a skill shipping anything besides SKILL.md needs an extras arm
+  if [ -n "$(ls -A "$d" 2>/dev/null | grep -v '^SKILL.md$')" ]; then
+    # Range-free on purpose. Two attempts at extracting the function body with
+    # awk reported every arm except the LAST one as missing, and I could not
+    # account for the position dependence -- so the mechanism went rather than
+    # staying in with a theory attached to it. An arm line is exactly 8 spaces,
+    # a name, and ')', which occurs only inside a case statement.
+    if ! printf '%s\n' "$EXTRAS_ARMS" | grep -qx "$n"; then
+      g10="$g10
+  skill '$n' ships files beyond SKILL.md but has no fetch_skill_extras arm"
+    fi
+  fi
+done
+# teachme's technique list is enumerated in install.sh because raw.githubusercontent
+# serves no directory listings; that enumeration must match the tree.
+for t in "$SKILLS_DIR"/teachme/techniques/*.md; do
+  [ -f "$t" ] || continue
+  b=$(basename "$t" .md)
+  grep -q "$b" install.sh || g10="$g10
+  teachme technique '$b' is on disk but not in install.sh's enumerated list"
+done
+if [ -z "$g10" ]; then
+  pass "G10 install.sh installs every shipped skill and fetches their extras"
+else
+  fail "G10 install.sh does not ship what the plugin contains:$g10
+  FIX: add the name to PLUGIN_SKILLS and an arm to fetch_skill_extras. A partial
+  install does not error -- the user simply never has the feature, and the
+  install prints success."
+fi
+
 # G5 — the user-visible version string must equal the gated **Version:** field.
 # A display literal is a second, ungated source of truth; ours drifted 38 releases.
 G5_SKILL="$SKILLS_DIR/co-dialectic/SKILL.md"

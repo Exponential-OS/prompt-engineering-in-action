@@ -25,9 +25,14 @@ PLUGIN_SKILLS=(
     "co-dialectic"
     "calibration-auditor"
     "fish-swarm"
+    "forage"
     "hallucination-detector"
     "handoff"
     "judge-panel"
+    "jury"
+    "model-capability-detector"
+    "onboarding"
+    "teachme"
     "unknown-unknown"
     "waky-waky"
 )
@@ -523,14 +528,54 @@ fetch_skill_extras() {
     local skill_name="$1"
     local skill_dir="$2"
     case "$skill_name" in
-        judge-panel)
+        jury)
             mkdir -p "$skill_dir/scripts"
-            if curl -fsSL "$REPO/plugins/co-dialectic/skills/jury/scripts/jury_panel.ts" -o "$skill_dir/scripts/jury_panel.ts"; then
+            if fetch_repo_file "$REPO/plugins/co-dialectic/skills/jury/scripts/jury_panel.ts" "$skill_dir/scripts/jury_panel.ts"; then
                 chmod +x "$skill_dir/scripts/jury_panel.ts" 2>/dev/null || true
                 echo "      └─ scripts/jury_panel.ts (cascade harness)"
             else
                 echo "      └─ ⚠️  failed to fetch scripts/jury_panel.ts — jury will not be functional"
             fi
+            ;;
+        model-capability-detector)
+            # jury THROWS without this -- it is the thing that resolves models.
+            # A partial install here is not degraded, it is non-functional.
+            mkdir -p "$skill_dir/scripts"
+            if fetch_repo_file "$REPO/plugins/co-dialectic/skills/model-capability-detector/scripts/detector.ts" "$skill_dir/scripts/detector.ts"; then
+                chmod +x "$skill_dir/scripts/detector.ts" 2>/dev/null || true
+                echo "      └─ scripts/detector.ts (model + capability detection)"
+            else
+                echo "      └─ ⚠️  failed to fetch scripts/detector.ts — jury cannot resolve models and will fail named"
+            fi
+            ;;
+        co-dialectic)
+            for extra in SKILL-lite.md task-persona-map.md; do
+                if fetch_repo_file "$REPO/plugins/co-dialectic/skills/co-dialectic/$extra" "$skill_dir/$extra"; then
+                    echo "      └─ $extra"
+                else
+                    echo "      └─ ⚠️  failed to fetch $extra"
+                fi
+            done
+            ;;
+        teachme)
+            if fetch_repo_file "$REPO/plugins/co-dialectic/skills/teachme/growth.schema.json" "$skill_dir/growth.schema.json"; then
+                echo "      └─ growth.schema.json"
+            else
+                echo "      └─ ⚠️  failed to fetch growth.schema.json"
+            fi
+            # Enumerated, not globbed: raw.githubusercontent serves files, not
+            # directory listings, so a remote install cannot discover these.
+            # G10 fails if this list and the tree disagree.
+            mkdir -p "$skill_dir/techniques"
+            for t in alternative-approaches audience-priming chain-of-thought \
+                     constraint-injection dialectic-tas few-shot-by-example \
+                     flipped-interaction meta-shortcut role-priming \
+                     socratic-questioning specificity-injection; do
+                fetch_repo_file "$REPO/plugins/co-dialectic/skills/teachme/techniques/$t.md" \
+                    "$skill_dir/techniques/$t.md" >/dev/null 2>&1 \
+                    || echo "      └─ ⚠️  failed to fetch techniques/$t.md"
+            done
+            echo "      └─ techniques/ (11 prompt-technique briefs)"
             ;;
         waky-waky)
             if fetch_repo_file "$REPO/plugins/co-dialectic/skills/waky-waky/resolve-memory-index.ts" "$skill_dir/resolve-memory-index.ts"; then
