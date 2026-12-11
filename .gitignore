@@ -60,3 +60,9 @@ node_modules/
 # enablement belong to the developer, not the repo (XOS-393).
 .claude/settings.json
 .claude/settings.local.json
+
+# Eval run artifacts. `claude plugin eval` writes these per run; they are outputs,
+# not sources. They also trip the leak gate: aggregate-result.json carries 16-digit
+# numbers that match a credential pattern, which is how this entry came to exist.
+plugins/*/evals/results/
+evals/results/
