@@ -24,7 +24,7 @@
  * Exit: ALWAYS 0. Never blocks the tool — this is signal, not gate (yet).
  */
 
-import { readdirSync, existsSync, readFileSync } from "fs";
+import { readdirSync, existsSync } from "fs";
 import { join } from "path";
 import { homedir } from "os";
 import { spawnSync } from "child_process";

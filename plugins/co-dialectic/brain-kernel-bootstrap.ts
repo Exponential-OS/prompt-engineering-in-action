@@ -30,14 +30,6 @@ import type { RegisterEngineOpts } from "../../../xos/plugins/brain-kernel/acl.t
 import type { LintFinding } from "../../../xos/plugins/brain-kernel/lint.ts";
 import type { BrainReadAPI } from "../../../xos/plugins/brain-kernel/lint.ts";
 
-// H3: resolve kernel path via BRAIN_KERNEL_ROOT env var with documented fallback.
-// Set BRAIN_KERNEL_ROOT when the kernel lives outside the standard sibling-repo layout.
-// Type-only imports above use literal relative paths (static resolution).
-// This variable is available for runtime-dynamic kernel creation patterns.
-const _kernelRoot: string =
-  process.env.BRAIN_KERNEL_ROOT ??
-  join(new URL(".", import.meta.url).pathname, "..", "..", "..", "xos", "plugins", "brain-kernel");
-
 export const ENGINE_ID = "co-dialectic";
 
 // ─── CodiState shape ─────────────────────────────────────────────────────────

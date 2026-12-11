@@ -8,7 +8,6 @@
  */
 
 import { spawnSync } from "child_process";
-import { createHash } from "crypto";
 import {
   closeSync,
   existsSync,
@@ -23,6 +22,7 @@ import {
 } from "fs";
 import { homedir, tmpdir } from "os";
 import { dirname, extname, join } from "path";
+import { safeSessionId } from "./session-state.ts";
 
 export interface HookInput {
   transcript_path?: string;
@@ -120,15 +120,6 @@ const DOM_DUMP_NAMES = [
 
 function nowIso(): string {
   return new Date().toISOString().replace(/\.\d{3}Z$/, "Z");
-}
-
-function safeSessionId(raw: unknown): string | null {
-  if (typeof raw !== "string" || raw.trim().length === 0) return null;
-  const trimmed = raw.trim();
-  const sanitized = trimmed.replace(/[^A-Za-z0-9._-]/g, "_").replace(/^\.+$/, "");
-  if (sanitized.length > 0 && sanitized.length <= 96) return sanitized;
-  const digest = createHash("sha256").update(trimmed).digest("hex").slice(0, 12);
-  return `session-${digest}`;
 }
 
 export function sessionIdFromInput(input: HookInput): string | null {

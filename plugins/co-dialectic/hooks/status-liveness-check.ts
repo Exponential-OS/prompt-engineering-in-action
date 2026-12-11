@@ -692,16 +692,6 @@ export function readMessageForVerification(input: HookInput): string {
   return (closing ?? opening) as string;
 }
 
-function readFinalAssistantMessage(input: HookInput): string {
-  if (typeof input.transcript_path !== "string" || input.transcript_path.trim().length === 0) {
-    throw new Error("missing transcript path");
-  }
-  const raw = tailContainingCurrentTurn(input.transcript_path);
-  const message = finalAssistantMessageFromTranscript(raw);
-  if (message === null) throw new Error("missing final assistant message");
-  return message;
-}
-
 function emitSilent(): never {
   process.exit(0);
 }

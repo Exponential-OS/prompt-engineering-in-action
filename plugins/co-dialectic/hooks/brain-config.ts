@@ -34,15 +34,14 @@
  * default — codi keeps logging rather than failing a turn over a config typo.
  */
 
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "fs";
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from "fs";
 import { homedir } from "os";
 import { dirname, isAbsolute, join, normalize, resolve, sep } from "path";
+import { codiStateDir } from "./session-state.ts";
 
 /** Config lives beside session state, OUTSIDE the plugin cache, so it survives reinstalls. */
 export function codiConfigPath(): string {
-  const dir =
-    process.env.CODI_STATE_DIR?.trim() || join(process.env.HOME?.trim() || homedir(), ".codialectic");
-  return join(dir, "config.json");
+  return join(codiStateDir(), "config.json");
 }
 
 /**
