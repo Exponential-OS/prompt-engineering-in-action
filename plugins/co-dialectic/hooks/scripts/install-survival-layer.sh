@@ -17,7 +17,7 @@
 #   4. Warn if multiple cached co-dialectic plugin versions are detected.
 #   5. (v4.17.0) Trigger one-shot migration of ~/.codialectic/state.json to
 #      co-dialectic/status-state.json via brain-kernel-bootstrap, if:
-#        - BRAIN_WORKSPACE_ROOT or CAREER_HOME env is set (workspace is known), AND
+#        - BRAIN_WORKSPACE_ROOT or CLAUDE_PROJECT_DIR is set (workspace is known), AND
 #        - ~/.codialectic/state.json exists (there is legacy state to migrate), AND
 #        - co-dialectic/status-state.json does NOT yet exist in the workspace.
 #
@@ -404,7 +404,7 @@ fi
 
 # ── 5. One-shot migration to brain-kernel (v4.17.0) ──────────────────────────
 # Trigger migration only when all three conditions hold:
-#   (a) a workspace root is known (BRAIN_WORKSPACE_ROOT or CAREER_HOME is set)
+#   (a) a workspace root is known (BRAIN_WORKSPACE_ROOT or CLAUDE_PROJECT_DIR is set)
 #   (b) legacy state exists at ~/.codialectic/state.json
 #   (c) workspace does not yet have co-dialectic/status-state.json
 #
@@ -412,7 +412,7 @@ fi
 # Failure here is NON-FATAL — the hook logs the error and continues.
 # The next SessionStart will retry until migration succeeds.
 
-WORKSPACE_ROOT="${BRAIN_WORKSPACE_ROOT:-${CAREER_HOME:-}}"
+WORKSPACE_ROOT="${BRAIN_WORKSPACE_ROOT:-${CLAUDE_PROJECT_DIR:-}}"
 BUN_BIN="${HOME}/.bun/bin/bun"
 BOOTSTRAP_TS="${CLAUDE_PLUGIN_ROOT:-}/brain-kernel-bootstrap.ts"
 # H3: resolve kernel path via BRAIN_KERNEL_ROOT env var with documented fallback.

@@ -581,6 +581,86 @@ Co-dialectic plugin: 83 BLOCK hits to 0. Anand-as-author attribution exempted vi
 
 ---
 
+## [5.1.0] - 2026-12-10 - codi stops reading another plugin's environment variable
+
+Anand: *"we are building products, not solutions for me and don't expect users to
+set environment variables. learn from other plugins etc on how it is done
+correctly."*
+
+Found by running a **hostile sandbox install** — not an isolated one — against the
+vendored copy a user actually gets. That distinction is the finding: a temp `HOME`
+proves the install does not touch yours; a scrubbed env proves it works for
+someone who is not you.
+
+### The defect: a layering violation
+
+```
+before:  BRAIN_WORKSPACE_ROOT > ... > CAREER_HOME env > process.cwd()
+after:   BRAIN_WORKSPACE_ROOT > ... > CLAUDE_PROJECT_DIR > process.cwd()
+```
+
+`CAREER_HOME` is **career-intelligence's** variable. codi is the standalone
+AGPL kernel that is supposed to know nothing about any workspace product, and it
+was reading one's config. A public codi user has no `CAREER_HOME` and no reason
+to. `CLAUDE_PROJECT_DIR` is **host-provided** — the user sets nothing.
+
+Four runtime files: `hooks/session-state.ts`, `hooks/unit-of-work-check.ts`,
+`hooks/user-prompt-submit.ts` (doc), `hooks/scripts/install-survival-layer.sh`.
+
+**Stated accurately rather than dramatically:** `workspaceRootFromInput` tries
+FOUR host-provided sources first — `input.workspace`, `.project_dir`,
+`.current_dir`, `input.cwd` — so `CAREER_HOME` was the sixth fallback and rarely
+reached. The practical blast radius was small. It was still wrong, and it still
+told every reader of that file that codi depends on a product it must not know
+about.
+
+### Why the official pattern settles this
+
+Across all 43 plugins in `claude-plugins-official`, **zero** require a user-set
+env var to locate anything: `${CLAUDE_PLUGIN_ROOT}` 280 uses / 64 files,
+`$CLAUDE_PROJECT_DIR` 14, `${CLAUDE_SKILL_DIR}` 20, and fixed dotdirs
+(`~/.claude` 65, `~/.local` 11). An env var is acceptable only as an **optional
+override over a working default** — which `BRAIN_WORKSPACE_ROOT` and
+`detector.ts:379`'s `CO_DIALECTIC_ENV` both are, and which `CAREER_HOME` was not.
+
+371 tests, 0 fail, unchanged.
+
+## [5.0.1] - 2026-12-10 - first full-repo simplify pass, behavior-preserving
+
+Anand: *"go, do full simplify on those 2 plugins."* The standalone whole-repo pass
+that exponential-developer 1.13.0's Stage 5.6 specified — own branch, own PR,
+nothing else in it.
+
+**Instrument: `codex-single-pass`**, named because the stage now requires naming
+what ran. `/simplify` is a built-in slash command and an agent cannot invoke one.
+
+**8 files, 11 insertions, 54 deletions (net −43).** Dead private functions,
+redundant guards, one-caller indirections, unused constants.
+
+**Before == after, verified by me rather than taken from the builder's report:**
+
+```
+371 pass / 0 fail across 22 files        (unchanged)
+test-plugin.sh  79 PASS / 0 FAIL / 0 WARN  (unchanged, G1-G11 all green)
+```
+
+Two things worth recording:
+
+**The builder reported 78/1, not 79/0, and that was the honest number.** Its
+sandbox has no DNS, so `test-plugin.sh`'s remote-fetch check failed with
+`curl: (6) Could not resolve host: raw.githubusercontent.com`. It said so and
+explicitly declined to claim the acceptance bar was met. Re-run with network, the
+gate is 79/0/0. A builder that reports the failing number it actually saw is worth
+more than one that reports the number you asked for.
+
+**It was warned off two files and respected both.** `hooks/status-liveness-check.ts`
+lost 10 lines, which looked alarming given the warning — but the removal was an
+unused private `readFinalAssistantMessage`, and the multi-code-point persona-icon
+regex (`EMOJI_ATOM` / `PERSONA_LEAD`) is untouched with its 9 tests green. The
+deliberate jq/python3 duplication in `hooks/statusline.sh` was left alone too.
+
+Zero changes discarded — nothing it attempted crossed a pinned behavior.
+
 ## [5.0.0] - 2026-12-10 - model & capability detection replaces every static pin; judge-panel becomes jury (XOS-456)
 
 **BREAKING.** Four distinct breaks, each able to fail a caller. Migration below.
