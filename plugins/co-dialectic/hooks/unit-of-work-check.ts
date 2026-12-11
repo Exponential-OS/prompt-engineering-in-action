@@ -14,7 +14,7 @@
  * banner reminding the user that the unit of work hasn't closed yet.
  *
  * WORKSPACE-IDENTITY GATE — same pattern as the v0.66 session-logger fix:
- *   - $CAREER_HOME env var matches cwd, OR
+ *   - $CLAUDE_PROJECT_DIR (host-provided) matches cwd, OR
  *   - brain/identity/ dir exists in cwd, OR
  *   - .career-os-workspace sentinel exists
  * None match → silent no-op (this is a Career-OS-coupled discipline; do not
@@ -44,8 +44,8 @@ interface HookInput {
 }
 
 function isCareerOsWorkspace(cwd: string): boolean {
-  const careerHome = process.env.CAREER_HOME;
-  if (careerHome && careerHome.trim() === cwd) return true;
+  const projectDir = process.env.CLAUDE_PROJECT_DIR;
+  if (projectDir && projectDir.trim() === cwd) return true;
   if (existsSync(join(cwd, "brain", "identity"))) return true;
   if (existsSync(join(cwd, ".career-os-workspace"))) return true;
   return false;
