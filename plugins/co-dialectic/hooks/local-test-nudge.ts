@@ -101,9 +101,9 @@ export function hasSkippedVerificationSignal(message: string): boolean {
   const lower = normalized(message);
   if (UNAMBIGUOUS_SIGNAL_PHRASES.some((phrase) => lower.includes(phrase))) return true;
 
-  if (/\b(?:i\s+)?(?:don't|do not)\s+have\s+auth\b/.test(lower)) {
-    const match = lower.match(/\b(?:i\s+)?(?:don't|do not)\s+have\s+auth\b/);
-    return match?.index !== undefined && hasTestingContextNearPhrase(lower, match[0], match.index);
+  const authMatch = lower.match(/\b(?:i\s+)?(?:don't|do not)\s+have\s+auth\b/);
+  if (authMatch) {
+    return authMatch.index !== undefined && hasTestingContextNearPhrase(lower, authMatch[0], authMatch.index);
   }
 
   for (const phrase of AMBIGUOUS_SIGNAL_PHRASES) {

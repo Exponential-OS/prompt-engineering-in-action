@@ -43,7 +43,6 @@
 
 import { readFileSync, existsSync } from "fs";
 import { join } from "path";
-import { homedir } from "os";
 import { DEFAULT_STALE_SECS, evaluateSharedLiveness } from "./liveness.ts";
 import {
   consumeCostNudgeForSession,
@@ -98,19 +97,6 @@ interface UserPromptSubmitInput extends SessionAwareHookInput {}
 // ─── State loading ────────────────────────────────────────────────────────────
 
 
-
-/**
- * resolveWorkspaceRoot — determine the workspace root to use for brain reads.
- *
- * Priority: BRAIN_WORKSPACE_ROOT env > CAREER_HOME env > process.cwd().
- *
- * SPEC-CLARIFICATION-NEEDED: in multi-workspace installations (xTeamOS, etc.)
- * BRAIN_WORKSPACE_ROOT must be explicitly set per workspace. Falling back to
- * cwd is only correct when the hook fires inside the workspace directory tree.
- */
-function resolveWorkspaceRoot(input: UserPromptSubmitInput = {}): string {
-  return workspaceRootFromInput(input);
-}
 
 /**
  * loadSessionState — load this session's own state file (XOS-391).
@@ -326,7 +312,7 @@ export function recordUserPrompt(
     installed_version: durableState.installed_version,
     install_scope: resolveInstallScope(),
     session_id: sessionId,
-    workspace_root: resolveWorkspaceRoot(input),
+    workspace_root: workspaceRootFromInput(input),
     last_user_prompt_ts: now.toISOString(),
   } as CodiState & Record<string, unknown>;
 
@@ -636,7 +622,7 @@ async function main(): Promise<void> {
   if (!onboarded && state.growth_total_turns >= ONBOARDING_TURN_WINDOW) markOnboarded();
   const baseContext = buildReminder(state, source, {
     liveness,
-    workspaceRoot: resolveWorkspaceRoot(hookInput),
+    workspaceRoot: workspaceRootFromInput(hookInput),
     onboarded,
   });
   const degradationNudge = buildDegradationNudge(liveness);

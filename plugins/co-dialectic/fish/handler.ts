@@ -20,7 +20,7 @@
  */
 
 import Anthropic from "@anthropic-ai/sdk";
-import { appendFileSync, mkdirSync } from "fs";
+import { appendFileSync } from "fs";
 import { homedir } from "os";
 import { join } from "path";
 
@@ -59,7 +59,6 @@ const FISH_MAX_TOKENS = 150;
 const FISH_TIMEOUT_MS = 20_000;
 
 const VALID_TIERS: Set<Tier> = new Set(["T0", "T1", "T2", "T3", "T4"]);
-const FISH_TIERS: Set<Tier> = new Set(["T1", "T2"]);
 const ESCALATE_TIERS: Set<Tier> = new Set(["T3", "T4"]);
 
 const SYSTEM_PROMPT =
