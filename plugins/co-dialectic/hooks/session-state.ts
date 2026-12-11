@@ -214,7 +214,11 @@ export function workspaceRootFromInput(input: SessionAwareHookInput): string {
 
   const cwd = nonEmpty(input.cwd);
   if (cwd) return cwd;
-  return nonEmpty(process.env.CAREER_HOME) ?? process.cwd();
+  // CLAUDE_PROJECT_DIR is HOST-PROVIDED: the user sets nothing. CAREER_HOME was
+  // career-intelligence's variable, and codi reading it was a layering violation —
+  // the standalone AGPL kernel knowing a workspace product's config. A public codi
+  // user has no CAREER_HOME and no reason to.
+  return nonEmpty(process.env.CLAUDE_PROJECT_DIR) ?? process.cwd();
 }
 
 export function readJsonObject(path: string): Record<string, unknown> | null {
