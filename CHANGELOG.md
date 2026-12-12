@@ -581,6 +581,14 @@ Co-dialectic plugin: 83 BLOCK hits to 0. Anand-as-author attribution exempted vi
 
 ---
 
+## [5.2.0] - 2026-12-11 - jury artifact digest (XOS-474 producer)
+
+- Append an artifact record to jury JSON: SHA-256 of the exact UTF-8 text embedded in juror prompts, byte count, source mode, and basename-only path (null for inline). Both input modes share one prompt/receipt boundary.
+- Preserve all existing result fields and their ordering; add quota-free digest and output-contract tests.
+- Document that this agent-computed digest is not authentication or a trust anchor. Consumer binding policy remains out of scope.
+- A consumer that independently hashes the artifact can detect a receipt whose digest does not match it — a receipt for a different diff. It does NOT detect a replay where the artifact text is byte-identical: two PRs reviewing the same diff legitimately produce the same digest. It binds neither PR identity nor execution freshness, and it authenticates nothing — an agent that never ran the jury can compute a correct-looking digest.
+- Harden portable basenames and empty-path handling; pin independent UTF-8, CRLF, and long-input vectors. **The generic string redactor was PULLED, not shipped.** Four attempts, and a cross-family jury found a distinct defect in each: line-suppression destroyed 3 of 5 real juror flags; an unanchored pattern produced `ruleshandler.ts`; boundary-anchoring mangled `</div>` and `GET /api/users` while leaking paths after `:`; and literal `$USER` replacement corrupted `artifact.sha256` and `final_verdict` — the digest broken by the code protecting it. The jury's verdict was to pull it for separate design review rather than patch a fifth time. What ships is structural: the artifact `path` field is a basename, and a `--artifact-file` read error reports a basename plus an error code rather than echoing the OS message. No arbitrary string is rewritten. Prompts and digest inputs are unchanged.
+
 ## [5.1.0] - 2026-12-10 - codi stops reading another plugin's environment variable
 
 Anand: *"we are building products, not solutions for me and don't expect users to

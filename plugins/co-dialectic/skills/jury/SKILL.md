@@ -356,13 +356,36 @@ verdict without prompting the main LLM again.
   },
   "all_flags": [],
   "cost_usd_estimate": 0.0041,
-  "cost_vs_naive_parallel_jury_ratio": 0.32
+  "cost_vs_naive_parallel_jury_ratio": 0.32,
+  "artifact": {
+    "sha256": "<64 lowercase hex characters>",
+    "bytes": 123,
+    "source": "file",
+    "path": "artifact.txt"
+  }
 }
 ```
 
 When escalation fires, `stage_2_tiebreaker` is populated and
 `final_verdict` comes from the tiebreaker, weighted by whichever small
 judge agreed with it.
+
+### Artifact record (plugin v5.2.0)
+
+`artifact.sha256` is SHA-256 of the exact artifact text embedded in all juror
+prompts, encoded as UTF-8 (not the rubric or prompt wrapper). `bytes` counts
+UTF-8 bytes, not JavaScript characters. File inputs are decoded as UTF-8 first;
+no trimming, normalization, or truncation is applied. Identical file and inline
+text produce identical digests. `source` is `file` or `inline`; `path` is only
+the basename for file input, and `null` for inline input. No absolute source
+path is included in this record. Existing fields retain their order and types.
+
+A consumer that independently hashes the artifact can detect a receipt whose digest does not match it — a receipt for a different diff. It does NOT detect a replay where the artifact text is byte-identical: two PRs reviewing the same diff legitimately produce the same digest. It binds neither PR identity nor execution freshness, and it authenticates nothing — an agent that never ran the jury can compute a correct-looking digest.
+
+Consumer policy (head SHA versus artifact digest binding) is outside this producer
+contract. Read the verdict and cross-family health separately. **No string redaction is applied to emitted output.** A generic redactor was attempted four times and pulled, because a cross-family jury found a distinct defect in every round: line-suppression destroyed 3 of 5 real juror flags; an unanchored pattern turned `rules/x/handler.ts` into `ruleshandler.ts`; boundary-anchoring mangled `</div>` and `GET /api/users` while still leaking paths after `:`; and literal `$USER` replacement corrupted the contract itself, altering `artifact.sha256` and rewriting `final_verdict`. Post-hoc surgery on arbitrary strings cannot distinguish a path from prose, HTML, a URL, a hex digest or a sibling username.
+
+Privacy is handled **structurally**, only where a path is known rather than guessed: the artifact `path` field carries a basename, and a `--artifact-file` read error reports a basename plus an error code instead of echoing the OS message (which embeds the full absolute path). Everything else — juror prose, flags, model names, URLs — is emitted verbatim. **A judge's prose could therefore contain an absolute path it chose to quote**; a general emission-privacy contract is tracked separately rather than claimed here. Prompts and digest inputs are unchanged.
 
 ### Cross-family health contract
 

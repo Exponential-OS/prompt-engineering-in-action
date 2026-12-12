@@ -43,7 +43,8 @@ import {
   unlinkSync,
 } from "fs";
 import { homedir, tmpdir } from "os";
-import { join } from "path";
+import { basename, join } from "path";
+import { createHash } from "node:crypto";
 import {
   detectCapabilities,
   type Lane,
@@ -97,6 +98,7 @@ interface CascadeResult {
   all_flags: string[];
   cost_usd_estimate: number;
   cost_vs_naive_parallel_jury_ratio: number | null;
+  artifact: ArtifactRecord;
 }
 
 interface ParsedArgs {
@@ -336,6 +338,37 @@ export function resolvePersona(
 ): string | null {
   if (cliPersona && cliPersona.trim()) return cliPersona.trim();
   return RUBRIC_DEFAULT_PERSONAS[rubric] ?? null;
+}
+
+export interface ArtifactRecord {
+  sha256: string;
+  bytes: number;
+  source: "file" | "inline";
+  path: string | null;
+}
+
+/** Hash the UTF-8 artifact text, never re-read its source file. */
+export function describeArtifact(text: string, artifactFile: string | null = null): ArtifactRecord {
+  const hasFile = artifactFile !== null && artifactFile.trim().length > 0;
+  // Both separators matter regardless of the host OS. Never emit a directory.
+  const leaf = hasFile ? artifactFile!.split(/[\\/]/).at(-1) : null;
+  return {
+    sha256: createHash("sha256").update(text, "utf8").digest("hex"),
+    bytes: Buffer.byteLength(text, "utf8"),
+    source: hasFile ? "file" : "inline",
+    path: leaf?.trim() && !/[\\/]/.test(leaf) ? leaf : null,
+  };
+}
+
+/** Shared boundary for inline/file inputs: prompt and receipt use the same text. */
+export function prepareArtifactPrompt(
+  rubricText: string, text: string, persona: string | null, artifactFile: string | null,
+): { prompt: string; artifact: ArtifactRecord } {
+  // No trimming, normalization, or truncation: buildPrompt embeds text verbatim.
+  return {
+    prompt: buildPrompt(rubricText, text, persona),
+    artifact: describeArtifact(text, artifactFile),
+  };
 }
 
 export function buildPrompt(rubricText: string, artifact: string, persona?: string | null): string {
@@ -1090,12 +1123,14 @@ function estimateCost(jurors: JurorResult[], tier: "cheapest" | "mostCapable"): 
   return Math.round(total * 1_000_000) / 1_000_000;
 }
 
-async function runCascade(
+export async function runCascade(
   rubricSlug: string,
   artifact: string,
   rubricText: string | null,
   tiebreaker: string | null,
   cliPersona: string | null = null,
+  artifactFile: string | null = null,
+  judges = { small: runSmallPanel, tiebreaker: runTiebreaker },
 ): Promise<CascadeResult> {
   const tb = tiebreaker ?? DEFAULT_TIEBREAKER;
   let template: string;
@@ -1111,16 +1146,17 @@ async function runCascade(
   }
 
   const effectivePersona = resolvePersona(rubricSlug, cliPersona);
-  const prompt = buildPrompt(template, artifact, effectivePersona);
+  const prepared = prepareArtifactPrompt(template, artifact, effectivePersona, artifactFile);
+  const { prompt } = prepared;
 
   // Stage 1 — small-fish panel
-  const small = await runSmallPanel(prompt);
+  const small = await judges.small(prompt);
   const { agreement, confidenceTier, escalate } = aggregate(small);
 
   // Stage 2 — tiebreaker (only if needed)
   let big: JurorResult | null = null;
   if (escalate) {
-    big = await runTiebreaker(prompt, tb);
+    big = await judges.tiebreaker(prompt, tb);
   }
 
   const {
@@ -1173,7 +1209,37 @@ async function runCascade(
     all_flags: allFlags,
     cost_usd_estimate: costActual,
     cost_vs_naive_parallel_jury_ratio: ratio,
+    artifact: prepared.artifact,
   };
+}
+
+/**
+ * Serialize the result. NO string redaction — deliberately, after four failed attempts.
+ *
+ * XOS-474 tried to scrub emitted strings four times and a cross-family jury found a
+ * distinct defect each round, all measured rather than argued:
+ *   1. suppressing lines containing `/` or `\` destroyed 3 of 5 real juror flags.
+ *   2. an unanchored absolute-path pattern turned "rules/x/handler.ts" into
+ *      "ruleshandler.ts".
+ *   3. boundary-anchoring mangled "</div>" and "GET /api/users" and still leaked
+ *      "path:/Users/<name>/..." — both directions forced by one character, since ':'
+ *      had to be excluded to protect "https://".
+ *   4. replacing the literal $USER everywhere corrupted the CONTRACT: USER=ba78 altered
+ *      artifact.sha256 and USER=pass rewrote final_verdict. Confining it to a free-text
+ *      key allowlist then left `persona` leaking, tainted nested contract fields under a
+ *      free-text parent, and a prefix collision rewrote a SIBLING user's path: with
+ *      HOME ending in "/ann", a path under ".../anna/" became "~a/...".
+ *
+ * The pattern is the finding: post-hoc surgery on arbitrary strings cannot distinguish a
+ * path from prose, HTML, a URL, a hex digest or a sibling username. The jury's verdict
+ * was to pull it rather than patch a fifth time, and that is what this is.
+ *
+ * Privacy is handled STRUCTURALLY instead, where a path is KNOWN rather than guessed:
+ * the artifact `path` field carries a basename, and the --artifact-file read error
+ * reports a basename plus an error code instead of echoing the OS message.
+ */
+export function serializeOutput(value: unknown, pretty = false): string {
+  return pretty ? JSON.stringify(value, null, 2) : JSON.stringify(value);
 }
 
 // ─── CLI argument parsing ───────────────────────────────────────────────────
@@ -1194,7 +1260,7 @@ function printUsageError(msg: string): never {
       "                     spec-coherence   → Jeff Dean\n" +
       "                     prompt-quality   → Shreyas Doshi\n" +
       "                     prompt-sharpen   → Shreyas Doshi\n" +
-      "                     hallucination / flattery / patent-safety → none\n",
+      "                     hallucination, flattery, patent-safety → none\n",
   );
   process.exit(2);
 }
@@ -1274,11 +1340,14 @@ async function main(): Promise<number> {
     try {
       artifact = readFileSync(args.artifactFile, "utf-8");
     } catch (e: unknown) {
-      const msg = e instanceof Error ? e.message : String(e);
+      // Structural, not textual: the OS message embeds the FULL absolute path, which is
+      // this user's home layout. We KNOW the path here, so we choose what to print —
+      // basename plus error code. See serializeOutput for why scrubbing was abandoned.
+      const code = (e as { code?: string } | null)?.code ?? "read failed";
       process.stderr.write(
-        JSON.stringify({
+        serializeOutput({
           version: VERSION,
-          error: `failed to read --artifact-file: ${msg}`,
+        error: `failed to read --artifact-file (${basename(args.artifactFile)}): ${code}. Check that the file exists and is readable.`,
         }) + "\n",
       );
       return 2;
@@ -1287,7 +1356,7 @@ async function main(): Promise<number> {
   if (artifact === null) {
     // Should be unreachable due to parseArgs validation.
     process.stderr.write(
-      JSON.stringify({ version: VERSION, error: "no artifact provided" }) + "\n",
+      serializeOutput({ version: VERSION, error: "no artifact provided" }) + "\n",
     );
     return 2;
   }
@@ -1300,11 +1369,12 @@ async function main(): Promise<number> {
       args.rubricText,
       args.tiebreaker,
       args.persona,
+      args.artifactFile,
     );
   } catch (e: unknown) {
     const msg = e instanceof Error ? e.message : String(e);
     process.stderr.write(
-      JSON.stringify({ version: VERSION, error: msg }) + "\n",
+      serializeOutput({ version: VERSION, error: msg }) + "\n",
     );
     return 2;
   }
@@ -1320,9 +1390,7 @@ async function main(): Promise<number> {
     }
   }
 
-  const json = args.silent
-    ? JSON.stringify(result)
-    : JSON.stringify(result, null, 2);
+  const json = serializeOutput(result, !args.silent);
   process.stdout.write(json + "\n");
 
   const code = exitCodeFor(result);
@@ -1345,7 +1413,7 @@ if (import.meta.main) {
     .catch((err: unknown) => {
       const msg = err instanceof Error ? err.message : String(err);
       process.stderr.write(
-        JSON.stringify({ version: VERSION, error: `uncaught: ${msg}` }) + "\n",
+        serializeOutput({ version: VERSION, error: `uncaught: ${msg}` }) + "\n",
       );
       process.exit(2);
     });

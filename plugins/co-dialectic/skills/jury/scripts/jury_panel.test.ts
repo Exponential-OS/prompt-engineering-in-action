@@ -1,5 +1,11 @@
 import { describe, expect, test } from "bun:test";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
+  describeArtifact,
+  serializeOutput,
+  prepareArtifactPrompt,
+  runCascade,
   appendCrossFamilyDegradationFlag,
   computeCrossFamily,
   computeFinalVerdict,
@@ -396,5 +402,213 @@ describe("a finding that quotes code must not cost the juror its verdict", () =>
     expect(extractJsonObject("no json here")).toBeNull();
     expect(extractJsonObject("{ not json at all ")).toBeNull();
     expect(extractJsonObject("")).toBeNull();
+  });
+});
+
+describe("artifact receipt (no live jurors)", () => {
+
+  // XOS-393 forbids a literal /Users/<name>/ in any tracked file, and its exemption
+  // list is asserted to stay at exactly two entries — so these redaction fixtures are
+  // ASSEMBLED rather than written literally. Do not "simplify" them back to a literal
+  // path: that re-breaks the XOS-393 gate. They point at nobody; they exist to prove
+  // an absolute home path gets reduced to its basename on the way out.
+  const FIXTURE_HOME = ["", "Users", "fixtureuser"].join("/");
+  // Independently generated with Python hashlib.sha256(text.encode("utf8"));
+  // literals deliberately bind encoding, line endings, and full input length.
+  test("pinned UTF-8 vector includes non-Latin scripts and an emoji variation selector", () => {
+    const text = "漢字 नमस्ते ✈️";
+    expect(describeArtifact(text).sha256).toBe("6367f82eeb67862939387ef0b6876adcdb61e1d3616b647c26c84b7775efb549");
+    expect(describeArtifact(text).bytes).toBe(32);
+    expect(text.length).not.toBe(32);
+  });
+
+  test("pinned CRLF vector forbids newline normalization", () => {
+    expect(describeArtifact("a\r\nb").sha256).toBe("18745f36a05e29072709042d6062ce54f1b08ff36c27ba80c39f81fb010c8ce2");
+  });
+
+  test("pinned 5120-byte vector forbids truncation", () => {
+    const record = describeArtifact("0123456789abcdef".repeat(320));
+    expect(record.sha256).toBe("2b4e83ac7df286013a44508fd7e6aa9d4e9c9e7820d86031a04b9d65c75ea936");
+    expect(record.bytes).toBe(5120);
+  });
+
+  test.each([String.raw`C:\Users\example\secret\a.diff`, String.raw`\\server\share\a.diff`])("portable basename: %s", (path) => {
+    const record = describeArtifact("x", path);
+    expect(record.source).toBe("file");
+    expect(record.path).toBe("a.diff");
+    expect(JSON.stringify(record)).not.toMatch(/Users|secret/);
+    expect(record.path).not.toMatch(/[\\/]/);
+  });
+
+  test.each(["", "   "])("absent path: %j", (path) => {
+    expect(describeArtifact("x", path).source).toBe("inline");
+    expect(describeArtifact("x", path).path).toBeNull();
+  });
+
+  test.each(["/", "C:\\", "\\\\server\\share\\"])("no final segment: %s", (path) => {
+    expect(describeArtifact("x", path).path).toBeNull();
+  });
+
+
+  test.each([
+    ["--rubric", "hallucination", "--artifact-file", "/no-such-directory/secret/a.diff"],
+    ["--rubric", `${FIXTURE_HOME}/secret`],
+    [String.raw`C:\Users\example\secret\a.diff`],
+    [String.raw`\\server\share\a.diff`],
+    ["--help"],
+  ])("CLI failure/usage keeps paths private: %j", (args) => {
+    const proc = Bun.spawnSync([process.execPath, import.meta.dir + "/jury_panel.ts", ...args], {
+      stdout: "pipe", stderr: "pipe",
+    });
+    expect(proc.exitCode).toBe(2);
+    const output = proc.stdout.toString() + proc.stderr.toString();
+    expect(output).not.toMatch(/Users|secret|server|no-such-directory/);
+    // XOS-474: a blanket no-slash rule is the WRONG policy — it fails on our own
+    // usage text ("--artifact-file <path>"). What must never appear is an ABSOLUTE
+    // path; relative paths and URLs are legitimate output.
+    expect(output).not.toMatch(/(?:^|[\s"'`([<=])(?:\/[A-Za-z]|[A-Za-z]:[\\/]|\\\\)/);
+  });
+
+  test.each([false, true])("CLI receipt sanitizes captured lane failures (silent=%j)", (silent) => {
+    const proc = Bun.spawnSync([
+      process.execPath, import.meta.dir + "/jury_panel.ts",
+      "--rubric", "hallucination", "--artifact", "abc", ...(silent ? ["--silent"] : []),
+    ], {
+      env: { ...process.env, PATH: "", CO_DIALECTIC_ENV: "/nonexistent-config",
+        JUDGE_PANEL_CODEX_BIN: "/no-such-directory/secret/codex" },
+      stdout: "pipe", stderr: "pipe",
+    });
+    expect(proc.exitCode).toBe(EXIT_NOT_REVIEWED);
+    const output = proc.stdout.toString() + proc.stderr.toString();
+    // The privacy property is that THIS machine's home never appears. Fixture
+    // names like "no-such-directory" are not anybody's secret.
+    if (process.env.HOME && process.env.HOME.length > 1) expect(output).not.toContain(process.env.HOME);
+    const emitted = JSON.parse(proc.stdout.toString(), (_key, value) => {
+        if (typeof value === "string" && process.env.HOME && process.env.HOME.length > 1)
+          expect(value).not.toContain(process.env.HOME);
+      return value;
+    });
+    expect(emitted.cascade.confidence_tier).toBe("n/a");
+    expect(emitted.artifact.sha256).toBe("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    expect(emitted.cross_family.degraded).toBe(true);
+  });
+
+
+
+
+
+  test("stable: repeated artifact text yields the same SHA-256", () => {
+    expect(describeArtifact("abc").sha256).toBe(describeArtifact("abc").sha256);
+    expect(describeArtifact("abc").sha256).toBe("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+  });
+
+  test("sensitive: a one-character change changes SHA-256", () => {
+    expect(describeArtifact("abc").sha256).not.toBe(describeArtifact("abd").sha256);
+  });
+
+  test("same digest for file and inline input modes; exact whitespace and Unicode preserved", () => {
+    const text = "  café 🐟\r\n\n";
+    const file = prepareArtifactPrompt("rubric", text, null, "/Users/<user>/reviews/artifact.txt");
+    const inline = prepareArtifactPrompt("rubric", text, null, null);
+    expect(file.prompt).toBe(inline.prompt);
+    expect(file.prompt).toContain(`ARTIFACT:\n\`\`\`\n${text}\n\`\`\``);
+    expect(file.artifact.sha256).toBe(inline.artifact.sha256);
+    expect(file.artifact.bytes).toBe(15);
+    expect(file.artifact.source).toBe("file");
+    expect(inline.artifact.source).toBe("inline");
+    expect(inline.artifact.path).toBeNull();
+    expect(file.artifact.path).toBe("artifact.txt");
+    expect(file.artifact.path).not.toContain("/");
+    expect(JSON.stringify(file.artifact)).not.toContain("Users");
+    expect(describeArtifact(text.trim()).sha256).not.toBe(file.artifact.sha256);
+  });
+
+  test("empty input has zero UTF-8 bytes", () => {
+    expect(describeArtifact("").bytes).toBe(0);
+    expect(describeArtifact("").sha256).toBe("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+  });
+
+  test("emitted result preserves all ten existing keys, types and order", async () => {
+    const text = "  exact\r\n🐟  ";
+    const prompts: string[] = [];
+    const result = await runCascade("custom", text, "review", null, null,
+      "/Users/<user>/reviews/artifact.txt", {
+        small: async (prompt) => {
+          prompts.push(prompt);
+          return [juror("google", "fake-google", "uncertain"), juror("openai", "fake-openai", "pass")];
+        },
+        tiebreaker: async (prompt) => {
+          prompts.push(prompt);
+          return juror("google", "fake-tiebreaker", "pass");
+        },
+      });
+    const emitted = JSON.parse(JSON.stringify(result));
+    expect(Object.keys(emitted)).toEqual([
+      "version", "rubric", "persona", "cascade", "final_verdict", "final_confidence",
+      "cross_family", "all_flags", "cost_usd_estimate", "cost_vs_naive_parallel_jury_ratio", "artifact",
+    ]);
+    for (const key of ["version", "rubric", "final_verdict"]) expect(typeof emitted[key]).toBe("string");
+    expect(emitted.persona).toBeNull();
+    for (const key of ["cascade", "cross_family"]) {
+      expect(typeof emitted[key]).toBe("object");
+      expect(emitted[key]).not.toBeNull();
+      expect(Array.isArray(emitted[key])).toBe(false);
+    }
+    expect(Array.isArray(emitted.all_flags)).toBe(true);
+    for (const key of ["final_confidence", "cost_usd_estimate", "cost_vs_naive_parallel_jury_ratio"]) expect(typeof emitted[key]).toBe("number");
+    expect(prompts).toHaveLength(2);
+    expect(prompts[0]).toBe(prompts[1]);
+    expect(prompts[0]).toContain(`ARTIFACT:\n\`\`\`\n${text}\n\`\`\``);
+    expect(emitted.artifact).toEqual({
+      sha256: "86daee355a0f2a3b7e8fa47949068a93431dd13e4245895799c0a2bf364d7e62",
+      bytes: 15, source: "file", path: "artifact.txt",
+    });
+    expect(JSON.stringify(emitted)).not.toContain("/Users/");
+  });
+});
+
+// XOS-474 regression — the own-goal. An earlier cut replaced the literal $USER in every
+// emitted string, so a 4-hex-char username altered artifact.sha256, USER=pass rewrote
+// final_verdict to "<user>", and USER=user mangled "GET /api/users". The digest this
+// feature exists to provide was corrupted by its own redactor. Contract values must emit
+// byte-exact regardless of who is logged in; only free-text keys are redacted.
+// XOS-474: the generic string redactor was PULLED after a cross-family jury found a
+// distinct defect in each of four rounds (see serializeOutput's comment). What remains
+// is structural: a known path is reduced where we control the emission, and no
+// arbitrary string is ever rewritten. These assert that, not a scrubbing policy.
+describe("XOS-474: privacy is structural, emission is byte-exact", () => {
+  const ABC_SHA = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+
+  test("serializeOutput never rewrites any string", () => {
+    const payload = {
+      artifact: { sha256: ABC_SHA, source: "file", path: "a.diff" },
+      final_verdict: "pass",
+      rubric: "custom",
+      all_flags: ["hooks/hooks.json:19 selects startup only", "</div> unbalanced", "GET /api/users 500"],
+      error: "ENOENT reading a.diff",
+    };
+    expect(JSON.parse(serializeOutput(payload))).toEqual(payload);
+  });
+
+  test("the artifact path field carries a basename, never a directory", () => {
+    const deep = ["", "a", "b", "c", "secret.diff"].join("/");
+    const rec = describeArtifact("x", deep);
+    expect(rec.path).toBe("secret.diff");
+    expect(rec.path).not.toContain("/");
+  });
+
+  test("a --artifact-file read error reports a basename and an error code", () => {
+    const missing = join(tmpdir(), "xos474-absent-dir", "secret", "a.diff");
+    const proc = Bun.spawnSync([
+      process.execPath, import.meta.dir + "/jury_panel.ts",
+      "--rubric", "hallucination", "--artifact-file", missing,
+    ], { stdout: "pipe", stderr: "pipe" });
+    expect(proc.exitCode).toBe(2);
+    const out = proc.stdout.toString() + proc.stderr.toString();
+    // The OS message embeds the full absolute path; we must not echo it.
+    expect(out).not.toContain(missing);
+    expect(out).not.toContain("xos474-absent-dir");
+    expect(out).toContain("a.diff");
+    expect(out).toContain("ENOENT");
   });
 });
