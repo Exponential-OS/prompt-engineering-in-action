@@ -630,3 +630,46 @@ describe("artifact receipt (no live jurors)", () => {
     expect(JSON.stringify(emitted)).not.toContain("/Users/");
   });
 });
+
+// XOS-474 regression — the own-goal. An earlier cut replaced the literal $USER in every
+// emitted string, so a 4-hex-char username altered artifact.sha256, USER=pass rewrote
+// final_verdict to "<user>", and USER=user mangled "GET /api/users". The digest this
+// feature exists to provide was corrupted by its own redactor. Contract values must emit
+// byte-exact regardless of who is logged in; only free-text keys are redacted.
+describe("XOS-474: emission never corrupts contract values", () => {
+  const ABC_SHA = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+  const payload = (home: string) => ({
+    artifact: { sha256: ABC_SHA, source: "file", path: "a.diff" },
+    final_verdict: "pass",
+    rubric: "custom",
+    error: `ENOENT '${home}/secret/a.diff'`,
+    all_flags: ["hooks/hooks.json:19 selects startup only", "</div> unbalanced", "GET /api/users 500"],
+  });
+
+  for (const user of ["ba78", "pass", "user", "mark", "root", "a"]) {
+    test(`contract survives USER=${user}`, () => {
+      const home = ["", "Users", user].join("/");
+      const e = JSON.parse(serializeOutput(payload(home), false, { HOME: home, USER: user } as NodeJS.ProcessEnv));
+      expect(e.artifact.sha256).toBe(ABC_SHA);
+      expect(e.final_verdict).toBe("pass");
+      expect(e.rubric).toBe("custom");
+      expect(e.artifact.source).toBe("file");
+      // free text IS redacted, and only there
+      expect(e.error).toBe("ENOENT '~/secret/a.diff'");
+      expect(e.all_flags).toEqual(payload(home).all_flags);
+    });
+  }
+
+  test("an unusable HOME disables redaction rather than mangling output", () => {
+    for (const home of ["", "/", "C:\\"]) {
+      const text = "GET /api/users 500";
+      expect(redactOutputText(text, { HOME: home, USER: "x" } as NodeJS.ProcessEnv)).toBe(text);
+    }
+  });
+
+  test("an empty HOME falls through to USERPROFILE", () => {
+    const home = ["", "Users", "winuser"].join("/");
+    expect(redactOutputText(`read ${home}/a.diff`, { HOME: "", USERPROFILE: home } as NodeJS.ProcessEnv))
+      .toBe("read ~/a.diff");
+  });
+});

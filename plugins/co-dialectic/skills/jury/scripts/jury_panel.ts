@@ -1214,54 +1214,74 @@ export async function runCascade(
 }
 
 /**
- * Redact THIS MACHINE's home directory from emitted strings, by literal value.
+ * Redact THIS MACHINE's home directory from FREE-TEXT fields only.
  *
- * Three pattern-based attempts failed, each measured against real output, and the
- * third failure is what settled the design:
- *   1. suppressing every line containing `/` or `\` destroyed 3 of 5 real juror flags
- *      from live runs, including "hooks/hooks.json:19 selects startup only".
- *   2. an unanchored absolute-path pattern ate relative paths too, turning
- *      "rules/x/handler.ts" into "ruleshandler.ts".
- *   3. boundary-anchoring fixed those and still mangled "</div>" into "<div>" and
- *      "GET /api/users" into "GET users", while LEAKING "path:/Users/<name>/..." and
- *      "file:///Users/<name>/...". A cross-family jury found both directions at once.
+ * Four attempts, and the first three failed the same way: a transformation applied
+ * blanket-wide to every string in the output. Each was measured, not theorised.
+ *   1. suppressing lines containing `/` or `\` destroyed 3 of 5 real juror flags.
+ *   2. an unanchored absolute-path pattern turned "rules/x/handler.ts" into
+ *      "ruleshandler.ts".
+ *   3. boundary-anchored matching mangled "</div>" and "GET /api/users" while still
+ *      leaking "path:/Users/<name>/..." — both directions forced by one character,
+ *      since ':' had to be excluded to protect "https://".
+ *   4. replacing the literal $USER everywhere corrupted the CONTRACT: USER=ba78
+ *      altered artifact.sha256, USER=pass rewrote final_verdict to "<user>", and
+ *      USER=user mangled "GET /api/users". The digest this feature exists to provide
+ *      was broken by its own redactor.
  *
- * The conclusion is structural: a regex cannot distinguish a filesystem path from
- * HTML, a URL route, or prose. Every pattern is simultaneously too greedy and too
- * narrow. So stop guessing at path-SHAPED text and redact the one thing we actually
- * know — the literal home directory of the machine we are running on, and the
- * username inside it. That is the real threat (this user's identity and layout
- * reaching a public PR body), it has no false positives, and someone else's
- * fictional "/Users/<other>/..." in judge prose was never our secret to protect.
+ * Two conclusions, both learned the expensive way:
+ *   - never pattern-match path-SHAPED text; replace the home path we actually know.
+ *   - never apply redaction to every string. A verdict, a rubric slug, a model name
+ *     and a hex digest are CONTRACT values, not prose, and must emit byte-exact.
+ *     Redaction is confined to the keys that carry free text.
  *
- * Note the artifact `path` field is redacted separately and structurally, by taking
- * the basename — that one IS a known path, so it needs no guessing either.
+ * The username is deliberately NOT replaced on its own: unanchored substring matching
+ * is unsound for exactly the reason attempt 4 showed, and the home-path replacement
+ * already removes the `/Users/<name>/` run that contains it.
  *
- * Apply only when emitting; the prompt, hash and internal verdict stay intact.
+ * The artifact `path` field is redacted separately and structurally, to its basename.
  */
+const FREE_TEXT_KEYS = new Set([
+  "error", "message", "reason", "raw_response", "flags", "all_flags",
+  "permissionDecisionReason", "stderr", "remediation",
+]);
+
+function resolveHome(env: NodeJS.ProcessEnv): string {
+  // `||` not `??`: an empty HOME must fall through, which `??` would not do.
+  const raw = (env.HOME || env.USERPROFILE || homedir() || "").trim();
+  const home = raw.replace(/[\\/]+$/, "");
+  // "/" or a drive root would rewrite half the output; require a real subpath.
+  if (home.length < 4 || !/[\\/]/.test(home)) return "";
+  return home;
+}
+
 export function redactOutputText(text: string, env: NodeJS.ProcessEnv = process.env): string {
-  // Existing confidence-tier sentinel is not a path.
   if (text === "n/a") return text;
-  const home = (env.HOME ?? env.USERPROFILE ?? "").replace(/[\\/]+$/, "");
-  let out = text;
-  if (home.length > 1) {
-    out = out.split(home).join("~");
-    // Windows-style spelling of the same home, if the env gave us a POSIX one.
-    const alt = home.replace(/\//g, "\\");
+  const home = resolveHome(env);
+  if (!home) return text;
+  let out = text.split(home).join("~");
+  for (const alt of [home.replace(/\//g, "\\"), home.replace(/\\/g, "/")]) {
     if (alt !== home) out = out.split(alt).join("~");
   }
-  const user = (env.USER ?? env.USERNAME ?? "").trim();
-  // Only redact a username distinctive enough to identify, and never a short token
-  // that would collide with ordinary words in judge prose.
-  if (user.length >= 4) out = out.split(user).join("<user>");
   return out;
 }
 
-export function serializeOutput(value: unknown, pretty = false): string {
-  return JSON.stringify(value, (_key, item) =>
-    typeof item === "string" ? redactOutputText(item) : item,
-    pretty ? 2 : undefined,
-  );
+/** Walk the result, redacting ONLY free-text fields. Contract values emit byte-exact. */
+function redactForEmission(value: unknown, env: NodeJS.ProcessEnv, freeText = false): unknown {
+  if (typeof value === "string") return freeText ? redactOutputText(value, env) : value;
+  if (Array.isArray(value)) return value.map((item) => redactForEmission(item, env, freeText));
+  if (value && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
+      out[key] = redactForEmission(item, env, freeText || FREE_TEXT_KEYS.has(key));
+    }
+    return out;
+  }
+  return value;
+}
+
+export function serializeOutput(value: unknown, pretty = false, env: NodeJS.ProcessEnv = process.env): string {
+  return JSON.stringify(redactForEmission(value, env), undefined, pretty ? 2 : undefined);
 }
 
 // ─── CLI argument parsing ───────────────────────────────────────────────────
