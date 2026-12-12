@@ -78,6 +78,42 @@ describe('capability discovery', () => {
     expect(google.ignoredOverrides?.join(' ')).toContain('GEMINI_CLI_DEFAULT_MODEL');
   });
 
+  // XOS-476 round 2, found by the cross-family jury. `effectiveEnv` is
+  // { ...parseEnv(file), ...processEnv }, so a stale PROCESS ghost SHADOWS a live pin the
+  // operator wrote in the config file. Falling straight to discovery there silently
+  // destroys their real choice while the CHANGELOG claims a valid override wins outright.
+  test('a stale process ghost does not destroy a live pin in the config file', async () => {
+    const f = fixture('GEMINI_CLI_DEFAULT_MODEL=gemini-11-amber-standard\n');
+    f.opts.env!.GEMINI_CLI_DEFAULT_MODEL = 'gemini-3.1-flash-lite-preview';
+    const google = (await detectCapabilities(f.opts)).lanes.find((lane) => lane.family === 'google')!;
+    expect(google.cheapest).toBe('gemini-11-amber-standard');
+    const note = google.ignoredOverrides?.join(' ') ?? '';
+    expect(note).toContain('gemini-3.1-flash-lite-preview');
+    expect(note).toContain("config file's");
+    expect(note).toContain('gemini-11-amber-standard');
+  });
+
+  test('a stale ghost shadowing an equally stale file pin falls through to discovery', async () => {
+    const f = fixture('GEMINI_CLI_DEFAULT_MODEL=gemini-also-obsolete\n');
+    f.opts.env!.GEMINI_CLI_DEFAULT_MODEL = 'gemini-3.1-flash-lite-preview';
+    const google = (await detectCapabilities(f.opts)).lanes.find((lane) => lane.family === 'google')!;
+    expect(parseGeminiModelCandidates(lineup).map((x) => x.slug)).toContain(google.cheapest!);
+    expect(google.ignoredOverrides?.join(' ')).toContain('ignored in favour of discovery');
+  });
+
+  // Discarding a stale override must not paper over a genuinely unresolvable family: with no
+  // eligible models at all there is nothing to fall back TO, and that is still a named error.
+  test('stale override plus empty discovery is still a named error, not a silent pick', async () => {
+    const f = fixture();
+    f.responses.agy = ok('claude-opus-5-5-high\tClaude Opus (High)');
+    f.opts.env!.GEMINI_CLI_DEFAULT_MODEL = 'gemini-3.1-flash-lite-preview';
+    const report = await detectCapabilities(f.opts);
+    const google = report.lanes.find((lane) => lane.family === 'google')!;
+    expect(google.reachable).toBe(false);
+    expect(google.error?.name).toBe('MODEL_DISCOVERY_EMPTY');
+    expect(report.downLanes.map((lane) => lane.family)).toContain('google');
+  });
+
   test('a VALID override still wins outright and records nothing as ignored', async () => {
     const f = fixture();
     f.opts.env!.GEMINI_CLI_DEFAULT_MODEL = 'gemini-11-amber-standard';

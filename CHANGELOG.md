@@ -614,8 +614,19 @@ Co-dialectic plugin: 83 BLOCK hits to 0. Anand-as-author attribution exempted vi
   detector returns `status: full` with zero down lanes and google resolving to
   `gemini-4-hydrogen-low` / `gemini-4-neon-high`, and a real jury cascade returns 2 families,
   `degraded: false`, exit 0, with both overrides named on stderr.
-- Three tests that encoded the old fatal behaviour are INVERTED IN PLACE with their
-  rationale rather than deleted, so the reversal is a recorded decision. 326/0 suite.
+- **Two** tests that encoded the old fatal behaviour are INVERTED IN PLACE with their
+  rationale rather than deleted, so the reversal is a recorded decision rather than a silent
+  loss of coverage; five more are new. (An earlier draft of this entry said "three inverted",
+  which the cross-family jury caught — it was two inverted and two added at the time.)
+- Round 2, from that jury review: a stale ghost in the PROCESS env SHADOWS a live pin in the
+  config file, because `effectiveEnv` is `{ ...parseEnv(file), ...processEnv }`. Falling
+  straight to discovery there silently destroyed the operator's real choice while this entry
+  claimed a valid override wins outright. The file's pin is now used when the effective one
+  is stale and the file's is live. Also from that review: `cross_family.stale_overrides_ignored`
+  carries the notice in the JSON, because `task-completed-judge-gate.ts` drops stderr whenever
+  stdout parses as JSON, so a stderr-only notice is invisible to the consumers that matter;
+  and `model-capability-detector/SKILL.md` still documented an absent override as a NAMED
+  ERROR, which is the same doc/code divergence this repo keeps paying for.
 
 ## [5.2.0] - 2026-12-11 - jury artifact digest (XOS-474 producer)
 

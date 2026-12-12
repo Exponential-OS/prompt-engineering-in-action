@@ -79,6 +79,11 @@ export interface CrossFamilyHealth {
   distinct_families_returned: number;
   degraded: boolean;
   down_lanes: CrossFamilyDownLane[];
+  /** Stale model overrides that were discarded in favour of discovery (XOS-476). The lanes
+   * are HEALTHY -- this never implies `degraded`. It is in the JSON because stderr is not a
+   * reliable channel: task-completed-judge-gate.ts drops stderr entirely whenever stdout
+   * parses as JSON, so a stderr-only notice is invisible to the consumers that matter. */
+  stale_overrides_ignored?: string[];
 }
 
 interface CascadeResult {
@@ -152,6 +157,8 @@ const ENV_FILE = loadEnv(CYBORG_ENV);
 
 // Cache the promise so concurrent judges share discovery, including failures.
 let googleLanePromise: Promise<Lane> | undefined;
+/** Stale overrides discarded during lane resolution, surfaced in the result JSON. */
+const staleOverrideNotices: string[] = [];
 async function googleLane(): Promise<Lane> {
   return googleLanePromise ??= (async () => {
     const report = await detectCapabilities();
@@ -163,8 +170,12 @@ async function googleLane(): Promise<Lane> {
     }
     // A stale override no longer kills the lane (XOS-476), but it must not go silent either:
     // the operator's config is wrong and only they can clear it. Once per process, because
-    // the lane promise is cached.
-    for (const note of lane.ignoredOverrides ?? []) process.stderr.write(`[jury] stale override ignored: ${note}\n`);
+    // the lane promise is cached. Recorded for the JSON too -- stderr alone is dropped by
+    // consumers that parse stdout.
+    for (const note of lane.ignoredOverrides ?? []) {
+      staleOverrideNotices.push(note);
+      process.stderr.write(`[jury] stale override ignored: ${note}\n`);
+    }
     return lane;
   })();
 }
@@ -957,6 +968,7 @@ export function computeCrossFamily(jurors: JurorResult[]): CrossFamilyHealth {
     distinct_families_returned: familiesReturned.size,
     degraded: familiesReturned.size < 2,
     down_lanes: downLanes,
+    ...(staleOverrideNotices.length > 0 ? { stale_overrides_ignored: [...staleOverrideNotices] } : {}),
   };
 }
 
