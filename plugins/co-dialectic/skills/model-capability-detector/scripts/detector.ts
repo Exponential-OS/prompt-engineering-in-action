@@ -197,9 +197,10 @@ export interface Lane {
   /** Empty for account-default: callers MUST NOT turn the read-back into a model flag. */
   modelArgs?: { cheapest: string[]; mostCapable: string[] };
   error?: DetectionError;
-  /** Overrides that named a model the CLI no longer offers. The lane stays REACHABLE and
-   * discovery supplies the model; this records what was discarded so the operator can see
-   * their config is stale without the review being the thing that pays for it. */
+  /** Overrides that named a model the CLI no longer offers. The lane stays REACHABLE; the
+   * model comes from the config file's own pin when that one is live, otherwise from
+   * discovery. Each entry says which. Recorded so the operator can see their config is
+   * stale without the review being the thing that pays for it. */
   ignoredOverrides?: string[];
 }
 export interface CapabilityReport {
@@ -345,6 +346,10 @@ async function detectLane(family: FamilyDefinition, io: DetectorIO, env: Environ
     for (const tier of ['cheapest', 'mostCapable'] as const) {
       const key = family.overrideKeys?.[tier];
       let override = key ? env[key] : undefined;
+      // `KEY=""` is the shell idiom for clearing a config-file pin for ONE invocation. It is
+      // an absent override, not a stale one: it must not be reported as stale and must not
+      // trigger the file rescue below, which would resurrect the very pin it was clearing.
+      if (override !== undefined && override.trim() === '') override = undefined;
       if (override !== undefined && !available.includes(override)) {
         // The process env outranks the config file in `effectiveEnv`, so a stale ghost
         // SHADOWS a perfectly good pin the operator wrote in the file. Falling straight to

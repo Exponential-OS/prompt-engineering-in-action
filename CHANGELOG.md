@@ -595,11 +595,17 @@ Co-dialectic plugin: 83 BLOCK hits to 0. Anand-as-author attribution exempted vi
   the config. So the operator fixes `.env`, every audit reports clean, and the lane keeps
   dying anyway. Observed values: `gemini-3.1-flash-lite-preview` /
   `gemini-3.1-pro-preview`, months stale, matching neither the current `.env` nor its backup.
-- And the trade was always wrong: the override is only ever an *optimization* over a default
-  the CLI supplies correctly by itself. Killing the lane for a stale one spends the entire
-  point of the panel — cross-family verification — to honour a preference. Falling back to a
-  model just enumerated from the CLI and validated against it is not fail-open, it is
-  self-healing.
+- And the trade was always wrong: the override is only ever an *optimization* over the model
+  discovery picks from the CLI's own live list. Killing the lane for a stale one spends the
+  entire point of the panel — cross-family verification — to honour a preference.
+- **The honest limit, stated rather than buried.** Discovery's pick is a slug the CLI just
+  listed, so it exists and is offered — but nothing here checks its cost, quota tier or
+  capability. An operator pinning a model for COST or POLICY reasons loses that guarantee
+  when their pin goes stale, and a typo'd pin now falls back instead of failing loudly. Both
+  are deliberate tradeoffs against a dead lane, and the notice is what makes them
+  recoverable, which is why it is in the result JSON and not only on stderr. An earlier draft
+  of this entry called the fallback "validated", which overstates it; the cross-family jury
+  flagged the wording twice before it was fully corrected.
 - A VALID override still wins outright and is untouched. Behaviour is uniform across
   surfaces: a stale override in the `.env` file is handled the same way as one in the
   process env. Making the file case fatal and the process case recoverable would need
@@ -622,7 +628,12 @@ Co-dialectic plugin: 83 BLOCK hits to 0. Anand-as-author attribution exempted vi
   config file, because `effectiveEnv` is `{ ...parseEnv(file), ...processEnv }`. Falling
   straight to discovery there silently destroyed the operator's real choice while this entry
   claimed a valid override wins outright. The file's pin is now used when the effective one
-  is stale and the file's is live. Also from that review: `cross_family.stale_overrides_ignored`
+  is stale and the file's is live. (This also retires an earlier claim that telling the two
+  surfaces apart "needs provenance threaded through the merged env map" — round 2 threaded
+  exactly that. What provenance buys is not a fatal/non-fatal split but the file-pin rescue.)
+  Round 3 then found that `KEY=""`, the shell idiom for clearing a file pin for one
+  invocation, was being read as a stale override and so RESURRECTED the pin it was clearing;
+  an explicitly emptied override is now absent, not stale. Also from that review: `cross_family.stale_overrides_ignored`
   carries the notice in the JSON, because `task-completed-judge-gate.ts` drops stderr whenever
   stdout parses as JSON, so a stderr-only notice is invisible to the consumers that matter;
   and `model-capability-detector/SKILL.md` still documented an absent override as a NAMED

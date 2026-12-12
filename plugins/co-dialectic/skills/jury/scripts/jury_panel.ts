@@ -79,10 +79,12 @@ export interface CrossFamilyHealth {
   distinct_families_returned: number;
   degraded: boolean;
   down_lanes: CrossFamilyDownLane[];
-  /** Stale model overrides that were discarded in favour of discovery (XOS-476). The lanes
-   * are HEALTHY -- this never implies `degraded`. It is in the JSON because stderr is not a
-   * reliable channel: task-completed-judge-gate.ts drops stderr entirely whenever stdout
-   * parses as JSON, so a stderr-only notice is invisible to the consumers that matter. */
+  /** Stale model overrides that were discarded (XOS-476): the model came from the config
+   * file's own pin or from discovery, and each entry says which. This is a CONFIG warning,
+   * not a lane failure -- it never implies `degraded`, and the lane it came from returned a
+   * verdict. It is in the JSON because stderr is not a reliable channel:
+   * task-completed-judge-gate.ts drops stderr entirely whenever stdout parses as JSON, so a
+   * stderr-only notice is invisible to the consumers that matter. */
   stale_overrides_ignored?: string[];
 }
 
@@ -157,8 +159,12 @@ const ENV_FILE = loadEnv(CYBORG_ENV);
 
 // Cache the promise so concurrent judges share discovery, including failures.
 let googleLanePromise: Promise<Lane> | undefined;
-/** Stale overrides discarded during lane resolution, surfaced in the result JSON. */
-const staleOverrideNotices: string[] = [];
+/** Stale overrides discarded during lane resolution, surfaced in the result JSON.
+ * A Set because lane resolution is promise-cached but this can be read more than once in a
+ * long-lived process, and an array accumulated duplicates. `computeCrossFamily` takes it as
+ * an explicit argument rather than reading it from module scope, so the exported function
+ * stays a pure function of its inputs and is testable without process-wide state. */
+const staleOverrideNotices = new Set<string>();
 async function googleLane(): Promise<Lane> {
   return googleLanePromise ??= (async () => {
     const report = await detectCapabilities();
@@ -173,7 +179,7 @@ async function googleLane(): Promise<Lane> {
     // the lane promise is cached. Recorded for the JSON too -- stderr alone is dropped by
     // consumers that parse stdout.
     for (const note of lane.ignoredOverrides ?? []) {
-      staleOverrideNotices.push(note);
+      staleOverrideNotices.add(note);
       process.stderr.write(`[jury] stale override ignored: ${note}\n`);
     }
     return lane;
@@ -947,7 +953,7 @@ function laneDownReason(juror: JurorResult): string {
   return "no verdict returned";
 }
 
-export function computeCrossFamily(jurors: JurorResult[]): CrossFamilyHealth {
+export function computeCrossFamily(jurors: JurorResult[], staleOverrides: readonly string[] = []): CrossFamilyHealth {
   const familiesReturned = new Set<string>();
   const downLanes: CrossFamilyDownLane[] = [];
 
@@ -968,7 +974,7 @@ export function computeCrossFamily(jurors: JurorResult[]): CrossFamilyHealth {
     distinct_families_returned: familiesReturned.size,
     degraded: familiesReturned.size < 2,
     down_lanes: downLanes,
-    ...(staleOverrideNotices.length > 0 ? { stale_overrides_ignored: [...staleOverrideNotices] } : {}),
+    ...(staleOverrides.length > 0 ? { stale_overrides_ignored: [...staleOverrides] } : {}),
   };
 }
 
@@ -1188,7 +1194,7 @@ export async function runCascade(
       if (!allFlags.includes(f)) allFlags.push(f);
     }
   }
-  const crossFamily = computeCrossFamily(jurorsForFlags);
+  const crossFamily = computeCrossFamily(jurorsForFlags, [...staleOverrideNotices]);
   allFlags = appendCrossFamilyDegradationFlag(
     allFlags,
     crossFamily,

@@ -73,7 +73,8 @@ describe('capability discovery', () => {
     // discovery picked, not the stale pin
     expect(google.cheapest).not.toBe('gemini-3.1-flash-lite-preview');
     expect(parseGeminiModelCandidates(lineup).map((x) => x.slug)).toContain(google.cheapest!);
-    // and it is NOT silent -- the operator has to be able to see their config is stale
+    // and it is NOT silent -- the operator has to be able to see their config is stale.
+    // (The model here comes from discovery because this fixture's config file has no pin.)
     expect(google.ignoredOverrides?.join(' ')).toContain('gemini-3.1-flash-lite-preview');
     expect(google.ignoredOverrides?.join(' ')).toContain('GEMINI_CLI_DEFAULT_MODEL');
   });
@@ -99,6 +100,27 @@ describe('capability discovery', () => {
     const google = (await detectCapabilities(f.opts)).lanes.find((lane) => lane.family === 'google')!;
     expect(parseGeminiModelCandidates(lineup).map((x) => x.slug)).toContain(google.cheapest!);
     expect(google.ignoredOverrides?.join(' ')).toContain('ignored in favour of discovery');
+  });
+
+  // XOS-476 round 3, found by the cross-family jury. `KEY=""` is the shell idiom for clearing
+  // a config-file pin for ONE invocation. Treating it as a stale override made the file rescue
+  // resurrect the very pin the operator was clearing.
+  test('an explicitly emptied override clears the file pin instead of resurrecting it', async () => {
+    const f = fixture('GEMINI_CLI_DEFAULT_MODEL=gemini-11-amber-standard\n');
+    f.opts.env!.GEMINI_CLI_DEFAULT_MODEL = '';
+    const google = (await detectCapabilities(f.opts)).lanes.find((lane) => lane.family === 'google')!;
+    expect(google.cheapest).not.toBe('gemini-11-amber-standard');
+    expect(parseGeminiModelCandidates(lineup).map((x) => x.slug)).toContain(google.cheapest!);
+    // an absent override is not a stale one: nothing to report
+    expect(google.ignoredOverrides).toBeUndefined();
+  });
+
+  test('a whitespace-only override is absent too, not stale', async () => {
+    const f = fixture('GEMINI_CLI_DEFAULT_MODEL=gemini-11-amber-standard\n');
+    f.opts.env!.GEMINI_CLI_DEFAULT_MODEL = '   ';
+    const google = (await detectCapabilities(f.opts)).lanes.find((lane) => lane.family === 'google')!;
+    expect(google.cheapest).not.toBe('gemini-11-amber-standard');
+    expect(google.ignoredOverrides).toBeUndefined();
   });
 
   // Discarding a stale override must not paper over a genuinely unresolvable family: with no
@@ -210,13 +232,16 @@ describe('session cache and config ownership', () => {
     expect(report.status).toBe('error');
     expect(report.lanes.every((x) => x.cheapest === undefined)).toBe(true);
   });
-  // XOS-476: the first assertion here also inverted. A stale override is treated the same
-  // whichever surface it came from -- file or process env. Making a FILE one fatal while a
-  // PROCESS one falls back is tempting (a file override really is something the operator
-  // typed and can see), but it needs provenance threaded through the merged env map to buy
-  // a distinction that does not change the right answer: either way the override is a
-  // preference, the CLI default is correct, and killing cross-family review over last
-  // quarter's model name is the same bad trade. Uniform beats clever.
+  // XOS-476: the first assertion here also inverted. A stale override is non-fatal whichever
+  // surface it came from -- file or process env -- because either way it is a preference and
+  // killing cross-family review over last quarter's model name is the same bad trade.
+  //
+  // My original note here said distinguishing the two "needs provenance threaded through the
+  // merged env map". Round 2 then threaded exactly that (resolveSession passes fileEnv into
+  // detectLane), so the claim is obsolete and the jury caught it still sitting here. What
+  // provenance actually buys is NOT a fatal/non-fatal split: it is the file-pin rescue, so a
+  // stale process ghost cannot destroy a live pin the operator wrote down. Neither surface is
+  // fatal; provenance decides which live pin wins.
   test('stale file override is ignored too; process override still takes precedence', async () => {
     const f = fixture('GEMINI_CLI_DEFAULT_MODEL=gemini-obsolete\n');
     const stale = await detectCapabilities(f.opts);
