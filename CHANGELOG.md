@@ -581,6 +581,12 @@ Co-dialectic plugin: 83 BLOCK hits to 0. Anand-as-author attribution exempted vi
 
 ---
 
+## [5.2.0] - 2026-12-11 - jury artifact digest (XOS-474 producer)
+
+- Append an artifact record to jury JSON: SHA-256 of the exact UTF-8 text embedded in juror prompts, byte count, source mode, and basename-only path (null for inline). Both input modes share one prompt/receipt boundary.
+- Preserve all existing result fields and their ordering; add quota-free digest and output-contract tests.
+- Document that this agent-computed digest is not authentication or a trust anchor. Consumer binding policy remains out of scope.
+
 ## [5.1.0] - 2026-12-10 - codi stops reading another plugin's environment variable
 
 Anand: *"we are building products, not solutions for me and don't expect users to

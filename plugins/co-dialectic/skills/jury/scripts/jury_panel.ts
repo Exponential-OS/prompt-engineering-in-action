@@ -43,7 +43,8 @@ import {
   unlinkSync,
 } from "fs";
 import { homedir, tmpdir } from "os";
-import { join } from "path";
+import { join, basename } from "path";
+import { createHash } from "node:crypto";
 import {
   detectCapabilities,
   type Lane,
@@ -97,6 +98,7 @@ interface CascadeResult {
   all_flags: string[];
   cost_usd_estimate: number;
   cost_vs_naive_parallel_jury_ratio: number | null;
+  artifact: ArtifactRecord;
 }
 
 interface ParsedArgs {
@@ -336,6 +338,34 @@ export function resolvePersona(
 ): string | null {
   if (cliPersona && cliPersona.trim()) return cliPersona.trim();
   return RUBRIC_DEFAULT_PERSONAS[rubric] ?? null;
+}
+
+export interface ArtifactRecord {
+  sha256: string;
+  bytes: number;
+  source: "file" | "inline";
+  path: string | null;
+}
+
+/** Hash the UTF-8 artifact text, never re-read its source file. */
+export function describeArtifact(text: string, artifactFile: string | null = null): ArtifactRecord {
+  return {
+    sha256: createHash("sha256").update(text, "utf8").digest("hex"),
+    bytes: Buffer.byteLength(text, "utf8"),
+    source: artifactFile === null ? "inline" : "file",
+    path: artifactFile === null ? null : basename(artifactFile),
+  };
+}
+
+/** Shared boundary for inline/file inputs: prompt and receipt use the same text. */
+export function prepareArtifactPrompt(
+  rubricText: string, text: string, persona: string | null, artifactFile: string | null,
+): { prompt: string; artifact: ArtifactRecord } {
+  // No trimming, normalization, or truncation: buildPrompt embeds text verbatim.
+  return {
+    prompt: buildPrompt(rubricText, text, persona),
+    artifact: describeArtifact(text, artifactFile),
+  };
 }
 
 export function buildPrompt(rubricText: string, artifact: string, persona?: string | null): string {
@@ -1090,12 +1120,14 @@ function estimateCost(jurors: JurorResult[], tier: "cheapest" | "mostCapable"): 
   return Math.round(total * 1_000_000) / 1_000_000;
 }
 
-async function runCascade(
+export async function runCascade(
   rubricSlug: string,
   artifact: string,
   rubricText: string | null,
   tiebreaker: string | null,
   cliPersona: string | null = null,
+  artifactFile: string | null = null,
+  judges = { small: runSmallPanel, tiebreaker: runTiebreaker },
 ): Promise<CascadeResult> {
   const tb = tiebreaker ?? DEFAULT_TIEBREAKER;
   let template: string;
@@ -1111,16 +1143,17 @@ async function runCascade(
   }
 
   const effectivePersona = resolvePersona(rubricSlug, cliPersona);
-  const prompt = buildPrompt(template, artifact, effectivePersona);
+  const prepared = prepareArtifactPrompt(template, artifact, effectivePersona, artifactFile);
+  const { prompt } = prepared;
 
   // Stage 1 — small-fish panel
-  const small = await runSmallPanel(prompt);
+  const small = await judges.small(prompt);
   const { agreement, confidenceTier, escalate } = aggregate(small);
 
   // Stage 2 — tiebreaker (only if needed)
   let big: JurorResult | null = null;
   if (escalate) {
-    big = await runTiebreaker(prompt, tb);
+    big = await judges.tiebreaker(prompt, tb);
   }
 
   const {
@@ -1173,6 +1206,7 @@ async function runCascade(
     all_flags: allFlags,
     cost_usd_estimate: costActual,
     cost_vs_naive_parallel_jury_ratio: ratio,
+    artifact: prepared.artifact,
   };
 }
 
@@ -1300,6 +1334,7 @@ async function main(): Promise<number> {
       args.rubricText,
       args.tiebreaker,
       args.persona,
+      args.artifactFile,
     );
   } catch (e: unknown) {
     const msg = e instanceof Error ? e.message : String(e);

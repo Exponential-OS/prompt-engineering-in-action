@@ -356,13 +356,35 @@ verdict without prompting the main LLM again.
   },
   "all_flags": [],
   "cost_usd_estimate": 0.0041,
-  "cost_vs_naive_parallel_jury_ratio": 0.32
+  "cost_vs_naive_parallel_jury_ratio": 0.32,
+  "artifact": {
+    "sha256": "<64 lowercase hex characters>",
+    "bytes": 123,
+    "source": "file",
+    "path": "artifact.txt"
+  }
 }
 ```
 
 When escalation fires, `stage_2_tiebreaker` is populated and
 `final_verdict` comes from the tiebreaker, weighted by whichever small
 judge agreed with it.
+
+### Artifact record (plugin v5.2.0)
+
+`artifact.sha256` is SHA-256 of the exact artifact text embedded in all juror
+prompts, encoded as UTF-8 (not the rubric or prompt wrapper). `bytes` counts
+UTF-8 bytes, not JavaScript characters. File inputs are decoded as UTF-8 first;
+no trimming, normalization, or truncation is applied. Identical file and inline
+text produce identical digests. `source` is `file` or `inline`; `path` is only
+the basename for file input, and `null` for inline input. No absolute source
+path is included in this record. Existing fields retain their order and types.
+
+**A digest the agent computes is not a trust anchor.** The agent running the
+jury could compute a digest over different bytes than it later claims. This
+raises the cost of forgery; it does not authenticate the receipt or prove a
+judge ran. Consumer policy (head SHA versus artifact digest binding) is outside
+this producer contract. Read the verdict and cross-family health separately.
 
 ### Cross-family health contract
 

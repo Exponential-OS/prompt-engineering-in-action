@@ -1,5 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import {
+  describeArtifact,
+  prepareArtifactPrompt,
+  runCascade,
   appendCrossFamilyDegradationFlag,
   computeCrossFamily,
   computeFinalVerdict,
@@ -396,5 +399,73 @@ describe("a finding that quotes code must not cost the juror its verdict", () =>
     expect(extractJsonObject("no json here")).toBeNull();
     expect(extractJsonObject("{ not json at all ")).toBeNull();
     expect(extractJsonObject("")).toBeNull();
+  });
+});
+
+describe("artifact receipt (no live jurors)", () => {
+  test("stable: repeated artifact text yields the same SHA-256", () => {
+    expect(describeArtifact("abc").sha256).toBe(describeArtifact("abc").sha256);
+    expect(describeArtifact("abc").sha256).toBe("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+  });
+
+  test("sensitive: a one-character change changes SHA-256", () => {
+    expect(describeArtifact("abc").sha256).not.toBe(describeArtifact("abd").sha256);
+  });
+
+  test("same digest for file and inline input modes; exact whitespace and Unicode preserved", () => {
+    const text = "  café 🐟\r\n\n";
+    const file = prepareArtifactPrompt("rubric", text, null, "/Users/<user>/reviews/artifact.txt");
+    const inline = prepareArtifactPrompt("rubric", text, null, null);
+    expect(file.prompt).toBe(inline.prompt);
+    expect(file.prompt).toContain(`ARTIFACT:\n\`\`\`\n${text}\n\`\`\``);
+    expect(file.artifact.sha256).toBe(inline.artifact.sha256);
+    expect(file.artifact.bytes).toBe(15);
+    expect(file.artifact.source).toBe("file");
+    expect(inline.artifact.source).toBe("inline");
+    expect(inline.artifact.path).toBeNull();
+    expect(file.artifact.path).toBe("artifact.txt");
+    expect(file.artifact.path).not.toContain("/");
+    expect(JSON.stringify(file.artifact)).not.toContain("Users");
+    expect(describeArtifact(text.trim()).sha256).not.toBe(file.artifact.sha256);
+  });
+
+  test("empty input has zero UTF-8 bytes", () => {
+    expect(describeArtifact("").bytes).toBe(0);
+    expect(describeArtifact("").sha256).toBe("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+  });
+
+  test("emitted result preserves all ten existing keys, types and order", async () => {
+    const text = "  exact\r\n🐟  ";
+    const prompts: string[] = [];
+    const result = await runCascade("custom", text, "review", null, null,
+      "/Users/<user>/reviews/artifact.txt", {
+        small: async (prompt) => {
+          prompts.push(prompt);
+          return [juror("google", "fake-google", "uncertain"), juror("openai", "fake-openai", "pass")];
+        },
+        tiebreaker: async (prompt) => {
+          prompts.push(prompt);
+          return juror("google", "fake-tiebreaker", "pass");
+        },
+      });
+    const emitted = JSON.parse(JSON.stringify(result));
+    expect(Object.keys(emitted)).toEqual([
+      "version", "rubric", "persona", "cascade", "final_verdict", "final_confidence",
+      "cross_family", "all_flags", "cost_usd_estimate", "cost_vs_naive_parallel_jury_ratio", "artifact",
+    ]);
+    for (const key of ["version", "rubric", "final_verdict"]) expect(typeof emitted[key]).toBe("string");
+    expect(emitted.persona).toBeNull();
+    for (const key of ["cascade", "cross_family"]) {
+      expect(typeof emitted[key]).toBe("object");
+      expect(emitted[key]).not.toBeNull();
+      expect(Array.isArray(emitted[key])).toBe(false);
+    }
+    expect(Array.isArray(emitted.all_flags)).toBe(true);
+    for (const key of ["final_confidence", "cost_usd_estimate", "cost_vs_naive_parallel_jury_ratio"]) expect(typeof emitted[key]).toBe("number");
+    expect(prompts).toHaveLength(2);
+    expect(prompts[0]).toBe(prompts[1]);
+    expect(prompts[0]).toContain(`ARTIFACT:\n\`\`\`\n${text}\n\`\`\``);
+    expect(emitted.artifact).toEqual(describeArtifact(text, "artifact.txt"));
+    expect(JSON.stringify(emitted)).not.toContain("/Users/");
   });
 });
