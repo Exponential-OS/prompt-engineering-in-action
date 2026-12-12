@@ -60,8 +60,9 @@ describe('capability discovery', () => {
   // That rule assumed an override is something an operator typed into a file they can edit.
   // The ones that bite are ghosts inherited in the process env at launch -- in no file,
   // invisible to a grep of every dotfile, unaffected by fixing the config. It cost four live
-  // cross-family reviews, each time trading the entire point of the panel for a preference
-  // the CLI supplies correctly by itself. A stale override is now named and discarded.
+  // cross-family reviews, each time trading the entire point of the panel for a preference.
+  // A stale override is now named and discarded. Discovery's pick is a slug the CLI just
+  // listed -- that means it exists, NOT that its cost or capability was checked.
   test('stale override is ignored in favour of discovery, and the lane stays up', async () => {
     const f = fixture();
     f.opts.env!.GEMINI_CLI_DEFAULT_MODEL = 'gemini-3.1-flash-lite-preview';

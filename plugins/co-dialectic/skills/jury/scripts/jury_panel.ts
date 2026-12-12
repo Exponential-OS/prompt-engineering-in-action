@@ -81,8 +81,11 @@ export interface CrossFamilyHealth {
   down_lanes: CrossFamilyDownLane[];
   /** Stale model overrides that were discarded (XOS-476): the model came from the config
    * file's own pin or from discovery, and each entry says which. This is a CONFIG warning,
-   * not a lane failure -- it never implies `degraded`, and the lane it came from returned a
-   * verdict. It is in the JSON because stderr is not a reliable channel:
+   * not a lane failure -- it never implies `degraded`. It says nothing about whether that
+   * lane then produced a verdict: notices are recorded during model DISCOVERY, before any
+   * juror runs, so a lane can be noted here and still error or time out afterwards. Read
+   * `degraded` and `down_lanes` for lane health. It is in the JSON because stderr is not a
+   * reliable channel:
    * task-completed-judge-gate.ts drops stderr entirely whenever stdout parses as JSON, so a
    * stderr-only notice is invisible to the consumers that matter. */
   stale_overrides_ignored?: string[];

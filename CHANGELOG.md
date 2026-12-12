@@ -606,15 +606,17 @@ Co-dialectic plugin: 83 BLOCK hits to 0. Anand-as-author attribution exempted vi
   recoverable, which is why it is in the result JSON and not only on stderr. An earlier draft
   of this entry called the fallback "validated", which overstates it; the cross-family jury
   flagged the wording twice before it was fully corrected.
-- A VALID override still wins outright and is untouched. Behaviour is uniform across
-  surfaces: a stale override in the `.env` file is handled the same way as one in the
-  process env. Making the file case fatal and the process case recoverable would need
-  provenance threaded through the merged env map to buy a distinction that does not change
-  the right answer.
+- A VALID override still wins outright and is untouched. Neither surface is FATAL: a stale
+  override in the `.env` file and one in the process env are both discarded rather than
+  killing the lane. They are not identical beyond that, and the earlier wording ("handled the
+  same way") was too flat — a stale PROCESS override can be rescued by a live pin in the
+  file, whereas a stale FILE override has nothing behind it but discovery. That asymmetry is
+  what threading file provenance buys, not a fatal/non-fatal split.
 - It is not silent. `Lane.ignoredOverrides` records each discarded override, and the jury
-  writes `[jury] stale override ignored: <KEY>=<value> is not in the live <bin> lineup;
-  ignored in favour of discovery` to stderr — the operator's config is still wrong and only
-  they can clear it. A discarded preference does NOT set `degraded`, because a stale
+  writes it to stderr as `[jury] stale override ignored: <KEY>=<value> is not in the live
+  <bin> lineup; ` followed by either `ignored in favour of discovery` or `using the config
+  file's <KEY>=<rescued> instead` — the operator's config is still wrong and only they can
+  clear it. A discarded preference does NOT set `degraded`, because a stale
   preference must not read to a consumer as a dead lane.
 - Verified end-to-end with the real stale values live in the environment, not a fixture: the
   detector returns `status: full` with zero down lanes and google resolving to
@@ -622,8 +624,11 @@ Co-dialectic plugin: 83 BLOCK hits to 0. Anand-as-author attribution exempted vi
   `degraded: false`, exit 0, with both overrides named on stderr.
 - **Two** tests that encoded the old fatal behaviour are INVERTED IN PLACE with their
   rationale rather than deleted, so the reversal is a recorded decision rather than a silent
-  loss of coverage; five more are new. (An earlier draft of this entry said "three inverted",
-  which the cross-family jury caught — it was two inverted and two added at the time.)
+  loss of coverage; **seven** more are new. Counted from the diff rather than estimated:
+  9 added `test(` lines minus the 2 that are the rewritten inverted pair. The jury caught
+  this number wrong twice — first "three inverted", then "five new" — which is reason enough
+  to record how it was counted, because a miscount in a coverage claim devalues every other
+  number in the entry.
 - Round 2, from that jury review: a stale ghost in the PROCESS env SHADOWS a live pin in the
   config file, because `effectiveEnv` is `{ ...parseEnv(file), ...processEnv }`. Falling
   straight to discovery there silently destroyed the operator's real choice while this entry
