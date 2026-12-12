@@ -43,7 +43,7 @@ import {
   unlinkSync,
 } from "fs";
 import { homedir, tmpdir } from "os";
-import { join } from "path";
+import { basename, join } from "path";
 import { createHash } from "node:crypto";
 import {
   detectCapabilities,
@@ -1214,81 +1214,39 @@ export async function runCascade(
 }
 
 /**
- * Redact THIS MACHINE's home directory from FREE-TEXT fields only.
+ * Serialize the result. NO string redaction — deliberately, after four failed attempts.
  *
- * Four attempts, and the first three failed the same way: a transformation applied
- * blanket-wide to every string in the output. Each was measured, not theorised.
+ * XOS-474 tried to scrub emitted strings four times and a cross-family jury found a
+ * distinct defect each round, all measured rather than argued:
  *   1. suppressing lines containing `/` or `\` destroyed 3 of 5 real juror flags.
  *   2. an unanchored absolute-path pattern turned "rules/x/handler.ts" into
  *      "ruleshandler.ts".
- *   3. boundary-anchored matching mangled "</div>" and "GET /api/users" while still
- *      leaking "path:/Users/<name>/..." — both directions forced by one character,
- *      since ':' had to be excluded to protect "https://".
- *   4. replacing the literal $USER everywhere corrupted the CONTRACT: USER=ba78
- *      altered artifact.sha256, USER=pass rewrote final_verdict to "<user>", and
- *      USER=user mangled "GET /api/users". The digest this feature exists to provide
- *      was broken by its own redactor.
+ *   3. boundary-anchoring mangled "</div>" and "GET /api/users" and still leaked
+ *      "path:/Users/<name>/..." — both directions forced by one character, since ':'
+ *      had to be excluded to protect "https://".
+ *   4. replacing the literal $USER everywhere corrupted the CONTRACT: USER=ba78 altered
+ *      artifact.sha256 and USER=pass rewrote final_verdict. Confining it to a free-text
+ *      key allowlist then left `persona` leaking, tainted nested contract fields under a
+ *      free-text parent, and a prefix collision rewrote a SIBLING user's path: with
+ *      HOME ending in "/ann", a path under ".../anna/" became "~a/...".
  *
- * Two conclusions, both learned the expensive way:
- *   - never pattern-match path-SHAPED text; replace the home path we actually know.
- *   - never apply redaction to every string. A verdict, a rubric slug, a model name
- *     and a hex digest are CONTRACT values, not prose, and must emit byte-exact.
- *     Redaction is confined to the keys that carry free text.
+ * The pattern is the finding: post-hoc surgery on arbitrary strings cannot distinguish a
+ * path from prose, HTML, a URL, a hex digest or a sibling username. The jury's verdict
+ * was to pull it rather than patch a fifth time, and that is what this is.
  *
- * The username is deliberately NOT replaced on its own: unanchored substring matching
- * is unsound for exactly the reason attempt 4 showed, and the home-path replacement
- * already removes the `/Users/<name>/` run that contains it.
- *
- * The artifact `path` field is redacted separately and structurally, to its basename.
+ * Privacy is handled STRUCTURALLY instead, where a path is KNOWN rather than guessed:
+ * the artifact `path` field carries a basename, and the --artifact-file read error
+ * reports a basename plus an error code instead of echoing the OS message.
  */
-const FREE_TEXT_KEYS = new Set([
-  "error", "message", "reason", "raw_response", "flags", "all_flags",
-  "permissionDecisionReason", "stderr", "remediation",
-]);
-
-function resolveHome(env: NodeJS.ProcessEnv): string {
-  // `||` not `??`: an empty HOME must fall through, which `??` would not do.
-  const raw = (env.HOME || env.USERPROFILE || homedir() || "").trim();
-  const home = raw.replace(/[\\/]+$/, "");
-  // "/" or a drive root would rewrite half the output; require a real subpath.
-  if (home.length < 4 || !/[\\/]/.test(home)) return "";
-  return home;
-}
-
-export function redactOutputText(text: string, env: NodeJS.ProcessEnv = process.env): string {
-  if (text === "n/a") return text;
-  const home = resolveHome(env);
-  if (!home) return text;
-  let out = text.split(home).join("~");
-  for (const alt of [home.replace(/\//g, "\\"), home.replace(/\\/g, "/")]) {
-    if (alt !== home) out = out.split(alt).join("~");
-  }
-  return out;
-}
-
-/** Walk the result, redacting ONLY free-text fields. Contract values emit byte-exact. */
-function redactForEmission(value: unknown, env: NodeJS.ProcessEnv, freeText = false): unknown {
-  if (typeof value === "string") return freeText ? redactOutputText(value, env) : value;
-  if (Array.isArray(value)) return value.map((item) => redactForEmission(item, env, freeText));
-  if (value && typeof value === "object") {
-    const out: Record<string, unknown> = {};
-    for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
-      out[key] = redactForEmission(item, env, freeText || FREE_TEXT_KEYS.has(key));
-    }
-    return out;
-  }
-  return value;
-}
-
-export function serializeOutput(value: unknown, pretty = false, env: NodeJS.ProcessEnv = process.env): string {
-  return JSON.stringify(redactForEmission(value, env), undefined, pretty ? 2 : undefined);
+export function serializeOutput(value: unknown, pretty = false): string {
+  return pretty ? JSON.stringify(value, null, 2) : JSON.stringify(value);
 }
 
 // ─── CLI argument parsing ───────────────────────────────────────────────────
 
 function printUsageError(msg: string): never {
   process.stderr.write(
-    `jury_panel.ts: ${redactOutputText(msg)}\n\n` +
+    `jury_panel.ts: ${msg}\n\n` +
       "Usage: bun run jury_panel.ts --rubric <slug> (--artifact <text> | --artifact-file <path>)\n" +
       "                                  [--rubric-text <text>] [--tiebreaker <model>]\n" +
       "                                  [--persona <name(s)>]\n" +
@@ -1382,11 +1340,14 @@ async function main(): Promise<number> {
     try {
       artifact = readFileSync(args.artifactFile, "utf-8");
     } catch (e: unknown) {
-      const msg = e instanceof Error ? e.message : String(e);
+      // Structural, not textual: the OS message embeds the FULL absolute path, which is
+      // this user's home layout. We KNOW the path here, so we choose what to print —
+      // basename plus error code. See serializeOutput for why scrubbing was abandoned.
+      const code = (e as { code?: string } | null)?.code ?? "read failed";
       process.stderr.write(
         serializeOutput({
           version: VERSION,
-          error: `failed to read --artifact-file; check that the file exists and is readable.\n${msg}`,
+        error: `failed to read --artifact-file (${basename(args.artifactFile)}): ${code}. Check that the file exists and is readable.`,
         }) + "\n",
       );
       return 2;

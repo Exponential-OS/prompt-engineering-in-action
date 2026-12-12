@@ -1,7 +1,8 @@
 import { describe, expect, test } from "bun:test";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   describeArtifact,
-  redactOutputText,
   serializeOutput,
   prepareArtifactPrompt,
   runCascade,
@@ -448,35 +449,6 @@ describe("artifact receipt (no live jurors)", () => {
     expect(describeArtifact("x", path).path).toBeNull();
   });
 
-  test("output boundary redacts this machine's home, and nothing else", () => {
-    const home = process.env.HOME ?? "/nonexistent-home";
-    const emitted = JSON.parse(serializeOutput({
-      error: `ENOENT '${home}/secret/a.diff'`,
-      jurors: [{
-        raw_response: `failed at ${home}/secret/a.diff`,
-        // These must survive: real juror prose, HTML, a URL route, a docs URL, and
-        // somebody else's fictional path — none of them are this user's secret.
-        flags: [
-          "hooks/hooks.json:19 selects startup only",
-          "</div> was unbalanced",
-          "GET /api/users returned 500",
-          "see https://code.claude.com/docs/en/hooks",
-          "valid finding",
-        ],
-      }],
-      confidence: 78,
-    }));
-    expect(JSON.stringify(emitted)).not.toContain(home);
-    expect(emitted.error).toBe("ENOENT '~/secret/a.diff'");
-    expect(emitted.jurors[0].flags).toEqual([
-      "hooks/hooks.json:19 selects startup only",
-      "</div> was unbalanced",
-      "GET /api/users returned 500",
-      "see https://code.claude.com/docs/en/hooks",
-      "valid finding",
-    ]);
-    expect(emitted.confidence).toBe(78);
-  });
 
   test.each([
     ["--rubric", "hallucination", "--artifact-file", "/no-such-directory/secret/a.diff"],
@@ -521,44 +493,8 @@ describe("artifact receipt (no live jurors)", () => {
     expect(emitted.cross_family.degraded).toBe(true);
   });
 
-  // XOS-474 regression: an earlier cut suppressed every line containing "/" or "\\",
-  // which replaced 3 of these 5 real flags (captured from four live jury runs) with a
-  // placeholder. A code-review jury that cannot name a file is not a code-review jury.
-  test("redaction preserves relative paths, line refs and URLs in juror prose", () => {
-    const realFlags = [
-      "handler.ts:53-57 executes() accepts 'sh rules/x/handler.ts'",
-      "hooks/hooks.json:19 selects startup only, excluding resume",
-      "supported by https://code.claude.com/docs/en/hooks#pretooluse-decision-control",
-      "CHANGELOG.md:8-9 overclaims that every gate was inert",
-      "rules/gate-wire-coverage/handler.ts:54-63 accepts an unqualified path",
-    ];
-    for (const flag of realFlags) expect(redactOutputText(flag)).toBe(flag);
-  });
 
-  test("redaction replaces this machine's home by literal value", () => {
-    // Assembled, never literal: XOS-393 forbids a literal home path in a tracked file.
-    const H = ["", "Users", "fixtureuser"].join("/");
-    const env = { HOME: H, USER: "fixtureuser" } as NodeJS.ProcessEnv;
-    expect(redactOutputText(`read ${H}/secret/a.diff: ENOENT`, env))
-      .toBe("read ~/secret/a.diff: ENOENT");
-    // A path after ':' or inside a file:// URL escaped every pattern-based version.
-    expect(redactOutputText(`path:${H}/p/a.diff`, env)).toBe("path:~/p/a.diff");
-    expect(redactOutputText(`file://${H}/p/a.diff`, env)).toBe("file://~/p/a.diff");
-    // The space-bearing path that the pattern version leaked in full.
-    expect(redactOutputText(`${H}/My Folder/a.diff`, env)).toBe("~/My Folder/a.diff");
-  });
 
-  test("redaction leaves HTML, URL routes and other people's paths untouched", () => {
-    const env = { HOME: ["", "Users", "fixtureuser"].join("/"), USER: "fixtureuser" } as NodeJS.ProcessEnv;
-    for (const keep of [
-      "handler.ts:53-57 accepts 'sh rules/x/handler.ts'",
-      "hooks/hooks.json:19 selects startup only",
-      "</div> was unbalanced",
-      "GET /api/users returned 500",
-      "see https://code.claude.com/docs/en/hooks#pretooluse-decision-control",
-      ["", "Users", "someoneelse", "private", "a.diff"].join("/"),
-    ]) expect(redactOutputText(keep, env)).toBe(keep);
-  });
 
 
   test("stable: repeated artifact text yields the same SHA-256", () => {
@@ -636,40 +572,43 @@ describe("artifact receipt (no live jurors)", () => {
 // final_verdict to "<user>", and USER=user mangled "GET /api/users". The digest this
 // feature exists to provide was corrupted by its own redactor. Contract values must emit
 // byte-exact regardless of who is logged in; only free-text keys are redacted.
-describe("XOS-474: emission never corrupts contract values", () => {
+// XOS-474: the generic string redactor was PULLED after a cross-family jury found a
+// distinct defect in each of four rounds (see serializeOutput's comment). What remains
+// is structural: a known path is reduced where we control the emission, and no
+// arbitrary string is ever rewritten. These assert that, not a scrubbing policy.
+describe("XOS-474: privacy is structural, emission is byte-exact", () => {
   const ABC_SHA = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
-  const payload = (home: string) => ({
-    artifact: { sha256: ABC_SHA, source: "file", path: "a.diff" },
-    final_verdict: "pass",
-    rubric: "custom",
-    error: `ENOENT '${home}/secret/a.diff'`,
-    all_flags: ["hooks/hooks.json:19 selects startup only", "</div> unbalanced", "GET /api/users 500"],
+
+  test("serializeOutput never rewrites any string", () => {
+    const payload = {
+      artifact: { sha256: ABC_SHA, source: "file", path: "a.diff" },
+      final_verdict: "pass",
+      rubric: "custom",
+      all_flags: ["hooks/hooks.json:19 selects startup only", "</div> unbalanced", "GET /api/users 500"],
+      error: "ENOENT reading a.diff",
+    };
+    expect(JSON.parse(serializeOutput(payload))).toEqual(payload);
   });
 
-  for (const user of ["ba78", "pass", "user", "mark", "root", "a"]) {
-    test(`contract survives USER=${user}`, () => {
-      const home = ["", "Users", user].join("/");
-      const e = JSON.parse(serializeOutput(payload(home), false, { HOME: home, USER: user } as NodeJS.ProcessEnv));
-      expect(e.artifact.sha256).toBe(ABC_SHA);
-      expect(e.final_verdict).toBe("pass");
-      expect(e.rubric).toBe("custom");
-      expect(e.artifact.source).toBe("file");
-      // free text IS redacted, and only there
-      expect(e.error).toBe("ENOENT '~/secret/a.diff'");
-      expect(e.all_flags).toEqual(payload(home).all_flags);
-    });
-  }
-
-  test("an unusable HOME disables redaction rather than mangling output", () => {
-    for (const home of ["", "/", "C:\\"]) {
-      const text = "GET /api/users 500";
-      expect(redactOutputText(text, { HOME: home, USER: "x" } as NodeJS.ProcessEnv)).toBe(text);
-    }
+  test("the artifact path field carries a basename, never a directory", () => {
+    const deep = ["", "a", "b", "c", "secret.diff"].join("/");
+    const rec = describeArtifact("x", deep);
+    expect(rec.path).toBe("secret.diff");
+    expect(rec.path).not.toContain("/");
   });
 
-  test("an empty HOME falls through to USERPROFILE", () => {
-    const home = ["", "Users", "winuser"].join("/");
-    expect(redactOutputText(`read ${home}/a.diff`, { HOME: "", USERPROFILE: home } as NodeJS.ProcessEnv))
-      .toBe("read ~/a.diff");
+  test("a --artifact-file read error reports a basename and an error code", () => {
+    const missing = join(tmpdir(), "xos474-absent-dir", "secret", "a.diff");
+    const proc = Bun.spawnSync([
+      process.execPath, import.meta.dir + "/jury_panel.ts",
+      "--rubric", "hallucination", "--artifact-file", missing,
+    ], { stdout: "pipe", stderr: "pipe" });
+    expect(proc.exitCode).toBe(2);
+    const out = proc.stdout.toString() + proc.stderr.toString();
+    // The OS message embeds the full absolute path; we must not echo it.
+    expect(out).not.toContain(missing);
+    expect(out).not.toContain("xos474-absent-dir");
+    expect(out).toContain("a.diff");
+    expect(out).toContain("ENOENT");
   });
 });
