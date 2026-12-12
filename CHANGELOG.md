@@ -586,8 +586,8 @@ Co-dialectic plugin: 83 BLOCK hits to 0. Anand-as-author attribution exempted vi
 - Append an artifact record to jury JSON: SHA-256 of the exact UTF-8 text embedded in juror prompts, byte count, source mode, and basename-only path (null for inline). Both input modes share one prompt/receipt boundary.
 - Preserve all existing result fields and their ordering; add quota-free digest and output-contract tests.
 - Document that this agent-computed digest is not authentication or a trust anchor. Consumer binding policy remains out of scope.
-- A receipt can be checked against the artifact a consumer independently hashes, so a receipt copied from another PR or from an earlier run of this one no longer matches. It detects stale and mismatched receipts. It does not authenticate anything, and an agent that never ran the jury can still compute a correct-looking digest.
-- Harden portable basenames and empty-path handling; pin independent UTF-8, CRLF, and long-input vectors. Suppress path-bearing lines in CLI diagnostics and juror output (including slash-bearing code and URLs) without changing prompts or digest inputs.
+- A consumer that independently hashes the artifact can detect a receipt whose digest does not match it — a receipt for a different diff. It does NOT detect a replay where the artifact text is byte-identical: two PRs reviewing the same diff legitimately produce the same digest. It binds neither PR identity nor execution freshness, and it authenticates nothing — an agent that never ran the jury can compute a correct-looking digest.
+- Harden portable basenames and empty-path handling; pin independent UTF-8, CRLF, and long-input vectors. Redact THIS MACHINE's home directory and username from emitted strings by literal value, not by pattern. Three pattern attempts were abandoned after a cross-family jury found both failure directions at once: line-suppression destroyed 3 of 5 real juror flags, and boundary-anchored matching still mangled `</div>` and `GET /api/users` while leaking `path:/Users/<name>/...`. Prompts and digest inputs are unchanged.
 
 ## [5.1.0] - 2026-12-10 - codi stops reading another plugin's environment variable
 

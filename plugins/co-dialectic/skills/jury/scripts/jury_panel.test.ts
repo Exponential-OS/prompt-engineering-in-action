@@ -448,15 +448,33 @@ describe("artifact receipt (no live jurors)", () => {
     expect(describeArtifact("x", path).path).toBeNull();
   });
 
-  test("output boundary redacts paths in nested diagnostics and juror prose", () => {
+  test("output boundary redacts this machine's home, and nothing else", () => {
+    const home = process.env.HOME ?? "/nonexistent-home";
     const emitted = JSON.parse(serializeOutput({
-      error: `ENOENT '${FIXTURE_HOME}/secret/a.diff'`,
-      jurors: [{ raw_response: 'failed at C:\\Users\\example\\secret\\a.diff', flags: ["see /tmp/privatedir/a.diff", "valid finding"] }],
-      model: String.raw`\\server\share\model`,
+      error: `ENOENT '${home}/secret/a.diff'`,
+      jurors: [{
+        raw_response: `failed at ${home}/secret/a.diff`,
+        // These must survive: real juror prose, HTML, a URL route, a docs URL, and
+        // somebody else's fictional path — none of them are this user's secret.
+        flags: [
+          "hooks/hooks.json:19 selects startup only",
+          "</div> was unbalanced",
+          "GET /api/users returned 500",
+          "see https://code.claude.com/docs/en/hooks",
+          "valid finding",
+        ],
+      }],
       confidence: 78,
     }));
-    expect(JSON.stringify(emitted)).not.toMatch(/Users|secret|server|private/);
-    expect(emitted.jurors[0].flags[1]).toBe("valid finding");
+    expect(JSON.stringify(emitted)).not.toContain(home);
+    expect(emitted.error).toBe("ENOENT '~/secret/a.diff'");
+    expect(emitted.jurors[0].flags).toEqual([
+      "hooks/hooks.json:19 selects startup only",
+      "</div> was unbalanced",
+      "GET /api/users returned 500",
+      "see https://code.claude.com/docs/en/hooks",
+      "valid finding",
+    ]);
     expect(emitted.confidence).toBe(78);
   });
 
@@ -490,9 +508,12 @@ describe("artifact receipt (no live jurors)", () => {
     });
     expect(proc.exitCode).toBe(EXIT_NOT_REVIEWED);
     const output = proc.stdout.toString() + proc.stderr.toString();
-    expect(output).not.toMatch(/secret|no-such-directory/);
+    // The privacy property is that THIS machine's home never appears. Fixture
+    // names like "no-such-directory" are not anybody's secret.
+    if (process.env.HOME && process.env.HOME.length > 1) expect(output).not.toContain(process.env.HOME);
     const emitted = JSON.parse(proc.stdout.toString(), (_key, value) => {
-      if (typeof value === "string") expect(value).not.toMatch(/(?:^|[\s"'`([<=])(?:\/[A-Za-z]|[A-Za-z]:[\\/]|\\\\)/);
+        if (typeof value === "string" && process.env.HOME && process.env.HOME.length > 1)
+          expect(value).not.toContain(process.env.HOME);
       return value;
     });
     expect(emitted.cascade.confidence_tier).toBe("n/a");
@@ -514,18 +535,31 @@ describe("artifact receipt (no live jurors)", () => {
     for (const flag of realFlags) expect(redactOutputText(flag)).toBe(flag);
   });
 
-  test("redaction still strips absolute paths down to a basename", () => {
-    expect(redactOutputText(`ENOENT '${FIXTURE_HOME}/secret/a.diff'`)).toBe("ENOENT 'a.diff'");
-    expect(redactOutputText(String.raw`at C:\Users\e\x.diff`)).toBe("at x.diff");
-    expect(redactOutputText("BIN=/no-such-dir/secret/codex")).toBe("BIN=codex");
+  test("redaction replaces this machine's home by literal value", () => {
+    // Assembled, never literal: XOS-393 forbids a literal home path in a tracked file.
+    const H = ["", "Users", "fixtureuser"].join("/");
+    const env = { HOME: H, USER: "fixtureuser" } as NodeJS.ProcessEnv;
+    expect(redactOutputText(`read ${H}/secret/a.diff: ENOENT`, env))
+      .toBe("read ~/secret/a.diff: ENOENT");
+    // A path after ':' or inside a file:// URL escaped every pattern-based version.
+    expect(redactOutputText(`path:${H}/p/a.diff`, env)).toBe("path:~/p/a.diff");
+    expect(redactOutputText(`file://${H}/p/a.diff`, env)).toBe("file://~/p/a.diff");
+    // The space-bearing path that the pattern version leaked in full.
+    expect(redactOutputText(`${H}/My Folder/a.diff`, env)).toBe("~/My Folder/a.diff");
   });
 
-  // Documented limit, asserted rather than wished away: a path containing a space
-  // truncates at the space, so later segments survive. Guessing where such a path
-  // ends is what the rejected line-killing version was avoiding.
-  test("redaction truncates a space-bearing path at the space (known limit)", () => {
-    expect(redactOutputText("see /tmp/my dir/a.diff")).toBe("see my dir/a.diff");
+  test("redaction leaves HTML, URL routes and other people's paths untouched", () => {
+    const env = { HOME: ["", "Users", "fixtureuser"].join("/"), USER: "fixtureuser" } as NodeJS.ProcessEnv;
+    for (const keep of [
+      "handler.ts:53-57 accepts 'sh rules/x/handler.ts'",
+      "hooks/hooks.json:19 selects startup only",
+      "</div> was unbalanced",
+      "GET /api/users returned 500",
+      "see https://code.claude.com/docs/en/hooks#pretooluse-decision-control",
+      ["", "Users", "someoneelse", "private", "a.diff"].join("/"),
+    ]) expect(redactOutputText(keep, env)).toBe(keep);
   });
+
 
   test("stable: repeated artifact text yields the same SHA-256", () => {
     expect(describeArtifact("abc").sha256).toBe(describeArtifact("abc").sha256);

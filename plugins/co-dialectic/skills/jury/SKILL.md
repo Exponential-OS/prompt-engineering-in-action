@@ -380,12 +380,10 @@ text produce identical digests. `source` is `file` or `inline`; `path` is only
 the basename for file input, and `null` for inline input. No absolute source
 path is included in this record. Existing fields retain their order and types.
 
-A receipt can be checked against the artifact a consumer independently hashes, so a receipt copied from another PR or from an earlier run of this one no longer matches. It detects stale and mismatched receipts. It does not authenticate anything, and an agent that never ran the jury can still compute a correct-looking digest.
+A consumer that independently hashes the artifact can detect a receipt whose digest does not match it — a receipt for a different diff. It does NOT detect a replay where the artifact text is byte-identical: two PRs reviewing the same diff legitimately produce the same digest. It binds neither PR identity nor execution freshness, and it authenticates nothing — an agent that never ran the jury can compute a correct-looking digest.
 
 Consumer policy (head SHA versus artifact digest binding) is outside this producer
-contract. Read the verdict and cross-family health separately. CLI output suppresses
-lines containing either path separator in diagnostics and juror text; this conservatively
-removes slash-bearing code and URLs too. Prompts and digest inputs are unchanged.
+contract. Read the verdict and cross-family health separately. Emitted strings have THIS MACHINE's home directory and username replaced by `~` and `<user>`, by literal value. Pattern-based path redaction was tried three times and abandoned: a regex cannot tell a filesystem path from HTML or a URL route, so every version either destroyed real findings (`hooks/hooks.json:19` and `</div>` became placeholders) or leaked paths after unhandled punctuation. Relative paths, line references, URLs and other people's paths are left untouched — they were never this user's secret. The artifact `path` field is redacted separately and structurally, to its basename. Prompts and digest inputs are unchanged.
 
 ### Cross-family health contract
 

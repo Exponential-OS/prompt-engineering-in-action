@@ -1214,38 +1214,47 @@ export async function runCascade(
 }
 
 /**
- * Redact ABSOLUTE paths from emitted strings, boundary-anchored, to their basename.
+ * Redact THIS MACHINE's home directory from emitted strings, by literal value.
  *
- * The risk is a username and local filesystem layout reaching a public PR body. The
- * cost to avoid is destroying the output's value. Two earlier cuts erred in opposite
- * directions, both measured against real juror flags from four live runs:
- *   - suppressing every line containing `/` or `\` replaced 3 of 5 real flags with a
- *     placeholder, including "hooks/hooks.json:19 selects startup only" and a docs
- *     URL. A code-review jury that cannot name a file is not a code-review jury.
- *   - an unanchored absolute-path pattern ate relative paths too, turning
- *     "rules/x/handler.ts" into "ruleshandler.ts" and mangling "https://...".
+ * Three pattern-based attempts failed, each measured against real output, and the
+ * third failure is what settled the design:
+ *   1. suppressing every line containing `/` or `\` destroyed 3 of 5 real juror flags
+ *      from live runs, including "hooks/hooks.json:19 selects startup only".
+ *   2. an unanchored absolute-path pattern ate relative paths too, turning
+ *      "rules/x/handler.ts" into "ruleshandler.ts".
+ *   3. boundary-anchoring fixed those and still mangled "</div>" into "<div>" and
+ *      "GET /api/users" into "GET users", while LEAKING "path:/Users/<name>/..." and
+ *      "file:///Users/<name>/...". A cross-family jury found both directions at once.
  *
- * Anchoring the root to a token boundary fixes both: a mid-token "/" (as in
- * "rules/x/handler.ts") and the "//" inside "https://" are never match starts.
- * Absolute paths collapse to their final segment — the useful half, minus location.
+ * The conclusion is structural: a regex cannot distinguish a filesystem path from
+ * HTML, a URL route, or prose. Every pattern is simultaneously too greedy and too
+ * narrow. So stop guessing at path-SHAPED text and redact the one thing we actually
+ * know — the literal home directory of the machine we are running on, and the
+ * username inside it. That is the real threat (this user's identity and layout
+ * reaching a public PR body), it has no false positives, and someone else's
+ * fictional "/Users/<other>/..." in judge prose was never our secret to protect.
  *
- * Known limit, inherited and deliberate: a path containing spaces truncates at the
- * first space, so its later segments survive. Guessing where such a path ends is the
- * problem the line-killing version was avoiding, and it is the wrong trade.
+ * Note the artifact `path` field is redacted separately and structurally, by taking
+ * the basename — that one IS a known path, so it needs no guessing either.
  *
  * Apply only when emitting; the prompt, hash and internal verdict stay intact.
  */
-const ABSOLUTE_PATH =
-  /(^|[\s"'`([<=])((?:\/|[A-Za-z]:[\\/]|\\\\[^\s\\/]+[\\/])[^\s"'`)\]>,;]*)/g;
-
-export function redactOutputText(text: string): string {
+export function redactOutputText(text: string, env: NodeJS.ProcessEnv = process.env): string {
   // Existing confidence-tier sentinel is not a path.
   if (text === "n/a") return text;
-  return text.replace(ABSOLUTE_PATH, (_m, pre: string, path: string) => {
-    if (path === "/" ) return pre + path;
-    const leaf = path.split(/[\\/]/).filter(Boolean).at(-1) ?? "";
-    return pre + (leaf || "[redacted path]");
-  });
+  const home = (env.HOME ?? env.USERPROFILE ?? "").replace(/[\\/]+$/, "");
+  let out = text;
+  if (home.length > 1) {
+    out = out.split(home).join("~");
+    // Windows-style spelling of the same home, if the env gave us a POSIX one.
+    const alt = home.replace(/\//g, "\\");
+    if (alt !== home) out = out.split(alt).join("~");
+  }
+  const user = (env.USER ?? env.USERNAME ?? "").trim();
+  // Only redact a username distinctive enough to identify, and never a short token
+  // that would collide with ordinary words in judge prose.
+  if (user.length >= 4) out = out.split(user).join("<user>");
+  return out;
 }
 
 export function serializeOutput(value: unknown, pretty = false): string {
