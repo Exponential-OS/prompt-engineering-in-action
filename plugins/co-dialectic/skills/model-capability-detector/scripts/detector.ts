@@ -197,6 +197,11 @@ export interface Lane {
   /** Empty for account-default: callers MUST NOT turn the read-back into a model flag. */
   modelArgs?: { cheapest: string[]; mostCapable: string[] };
   error?: DetectionError;
+  /** Overrides that named a model the CLI no longer offers. The lane stays REACHABLE; the
+   * model comes from the config file's own pin when that one is live, otherwise from
+   * discovery. Each entry says which. Recorded so the operator can see their config is
+   * stale without the review being the thing that pays for it. */
+  ignoredOverrides?: string[];
 }
 export interface CapabilityReport {
   status: 'full' | 'degraded' | 'error';
@@ -300,7 +305,8 @@ function parseEnv(text: string): Environment {
 }
 function failure(name: string, message: string, remediation: string): DetectionError { return { name, message, remediation }; }
 
-async function detectLane(family: FamilyDefinition, io: DetectorIO, env: Environment, timeout: number): Promise<Lane> {
+async function detectLane(family: FamilyDefinition, io: DetectorIO, env: Environment, timeout: number,
+    fileEnv: Environment = {}): Promise<Lane> {
   const lane: Lane = { family: family.family, bin: family.bin, strategy: family.strategy, reachable: false };
   const down = (name: string, message: string): Lane => ({ ...lane, error: failure(name, `${family.family}: ${message}`, family.remediation) });
   try {
@@ -317,20 +323,52 @@ async function detectLane(family: FamilyDefinition, io: DetectorIO, env: Environ
     }
     const candidates = parseGeminiModelCandidates(result.stdout, family);
     const available = candidates.map((candidate) => candidate.slug);
-    // An override is deliberate operator intent, never a fallback or a cached choice.
+    // A VALID override is deliberate operator intent and still wins outright.
+    //
+    // A STALE one is not intent, and treating it as intent cost four live cross-family
+    // reviews (XOS-476). The original rule assumed an override is something an operator
+    // typed into a file they can edit. The ones that actually bite are ghosts inherited in
+    // the PROCESS environment at launch: present in no file, invisible to a grep of every
+    // dotfile, and unaffected by correcting the config -- so the operator fixes it, the
+    // audit says clean, and the lane keeps dying. Meanwhile the override was only ever an
+    // optimization over the model discovery picks from the CLI's own live list, so taking
+    // the lane down for it trades the whole point (cross-family verification) for a
+    // preference. Discovery's pick is a slug the CLI just listed -- it exists and is
+    // offered. That is weaker than "validated": nothing here checks its cost, quota tier
+    // or capability, so an operator pinning a model for COST or POLICY reasons loses that
+    // guarantee when their pin goes stale. The stderr + JSON notice is what makes that
+    // recoverable; see the CHANGELOG for why the alternative (dying) was worse.
+    //
+    // So: name it, discard it, and let discovery pick. The lane stays reachable, which
+    // means it does NOT set `degraded` -- a stale preference must not read as a dead lane.
     const picks: Record<string, string> = {};
+    const ignoredOverrides: string[] = [];
     for (const tier of ['cheapest', 'mostCapable'] as const) {
       const key = family.overrideKeys?.[tier];
-      const override = key ? env[key] : undefined;
+      let override = key ? env[key] : undefined;
+      // `KEY=""` is the shell idiom for clearing a config-file pin for ONE invocation. It is
+      // an absent override, not a stale one: it must not be reported as stale and must not
+      // trigger the file rescue below, which would resurrect the very pin it was clearing.
+      if (override !== undefined && override.trim() === '') override = undefined;
       if (override !== undefined && !available.includes(override)) {
-        return down('INVALID_MODEL_OVERRIDE', `${key} rejected ${JSON.stringify(override)}. Available: ${available.join(', ') || '(none)'}`);
+        // The process env outranks the config file in `effectiveEnv`, so a stale ghost
+        // SHADOWS a perfectly good pin the operator wrote in the file. Falling straight to
+        // discovery there would silently discard their valid choice and contradict "a valid
+        // override wins outright". Prefer the file's pin when it is live.
+        const fromFile = key ? fileEnv[key] : undefined;
+        const rescued = fromFile !== undefined && fromFile !== override && available.includes(fromFile) ? fromFile : undefined;
+        ignoredOverrides.push(
+          `${key}=${override} is not in the live ${family.bin} lineup; ` +
+          (rescued ? `using the config file's ${key}=${rescued} instead` : `ignored in favour of discovery`));
+        override = rescued;
       }
       const pick = override ?? selectLatestGeminiModel(candidates, tier, family.order);
       if (!pick) return down('MODEL_DISCOVERY_EMPTY', `no eligible TAB-separated models from ${family.bin}. Available: (none)`);
       picks[tier] = pick;
     }
     return { ...lane, reachable: true, cheapest: picks.cheapest, mostCapable: picks.mostCapable,
-      modelArgs: { cheapest: ['--model', picks.cheapest], mostCapable: ['--model', picks.mostCapable] } };
+      modelArgs: { cheapest: ['--model', picks.cheapest], mostCapable: ['--model', picks.mostCapable] },
+      ignoredOverrides: ignoredOverrides.length > 0 ? ignoredOverrides : undefined };
   } catch (error) { return down('CLI_UNAVAILABLE', String(error)); }
 }
 
@@ -386,7 +424,7 @@ async function resolveSession(opts: DetectOptions): Promise<CapabilityReport> {
     return { status: 'error', lanes, downLanes: lanes, error: problem };
   }
   const effectiveEnv = { ...parseEnv(config), ...Object.fromEntries(Object.entries(env).filter(([, value]) => value !== undefined)) };
-  const lanes = await Promise.all(families.map((family) => detectLane(family, io, effectiveEnv, opts.timeoutMs ?? 30_000)));
+  const lanes = await Promise.all(families.map((family) => detectLane(family, io, effectiveEnv, opts.timeoutMs ?? 30_000, parseEnv(config))));
   const count = new Set(lanes.filter((lane) => lane.reachable).map((lane) => lane.family)).size;
   const report: CapabilityReport = { status: count >= 2 ? 'full' : count === 1 ? 'degraded' : 'error', lanes, downLanes: lanes.filter((lane) => !lane.reachable) };
   if (!count) report.error = failure('NO_REACHABLE_FAMILIES', report.downLanes.map((lane) => `${lane.family}: ${lane.error?.name}: ${lane.error?.message}`).join('; '), report.downLanes.map((lane) => `${lane.family}: ${lane.error?.remediation}`).join('; '));

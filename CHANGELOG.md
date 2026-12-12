@@ -581,6 +581,69 @@ Co-dialectic plugin: 83 BLOCK hits to 0. Anand-as-author attribution exempted vi
 
 ---
 
+## [5.3.0] - 2026-12-12 - a stale model override is a stale preference, not a dead lane (XOS-476)
+
+- **A model override naming a model the CLI no longer offers is now named and discarded, and
+  the lane stays up.** It used to take the whole family lane down with
+  `INVALID_MODEL_OVERRIDE`, which set `cross_family.degraded` and made the jury refuse to
+  issue a verdict at all. That cost four live cross-family reviews.
+- The old rule's comment stated the reasoning: *"An override is deliberate operator intent,
+  never a fallback or a cached choice."* That assumption is what broke. It holds for an
+  override an operator typed into a file they can edit. The ones that actually bite are
+  ghosts inherited in the **process environment at launch** — present in no file, invisible
+  to a grep across every dotfile and LaunchAgent, and completely unaffected by correcting
+  the config. So the operator fixes `.env`, every audit reports clean, and the lane keeps
+  dying anyway. Observed values: `gemini-3.1-flash-lite-preview` /
+  `gemini-3.1-pro-preview`, months stale, matching neither the current `.env` nor its backup.
+- And the trade was always wrong: the override is only ever an *optimization* over the model
+  discovery picks from the CLI's own live list. Killing the lane for a stale one spends the
+  entire point of the panel — cross-family verification — to honour a preference.
+- **The honest limit, stated rather than buried.** Discovery's pick is a slug the CLI just
+  listed, so it exists and is offered — but nothing here checks its cost, quota tier or
+  capability. An operator pinning a model for COST or POLICY reasons loses that guarantee
+  when their pin goes stale, and a typo'd pin now falls back instead of failing loudly. Both
+  are deliberate tradeoffs against a dead lane, and the notice is what makes them
+  recoverable, which is why it is in the result JSON and not only on stderr. An earlier draft
+  of this entry called the fallback "validated", which overstates it; the cross-family jury
+  flagged the wording twice before it was fully corrected.
+- A VALID override still wins outright and is untouched. Neither surface is FATAL: a stale
+  override in the `.env` file and one in the process env are both discarded rather than
+  killing the lane. They are not identical beyond that, and the earlier wording ("handled the
+  same way") was too flat — a stale PROCESS override can be rescued by a live pin in the
+  file, whereas a stale FILE override has nothing behind it but discovery. That asymmetry is
+  what threading file provenance buys, not a fatal/non-fatal split.
+- It is not silent. `Lane.ignoredOverrides` records each discarded override, and the jury
+  writes it to stderr as `[jury] stale override ignored: <KEY>=<value> is not in the live
+  <bin> lineup; ` followed by either `ignored in favour of discovery` or `using the config
+  file's <KEY>=<rescued> instead` — the operator's config is still wrong and only they can
+  clear it. A discarded preference does NOT set `degraded`, because a stale
+  preference must not read to a consumer as a dead lane.
+- Verified end-to-end with the real stale values live in the environment, not a fixture: the
+  detector returns `status: full` with zero down lanes and google resolving to
+  `gemini-4-hydrogen-low` / `gemini-4-neon-high`, and a real jury cascade returns 2 families,
+  `degraded: false`, exit 0, with both overrides named on stderr.
+- **Two** tests that encoded the old fatal behaviour are INVERTED IN PLACE with their
+  rationale rather than deleted, so the reversal is a recorded decision rather than a silent
+  loss of coverage; **seven** more are new. Counted from the diff rather than estimated:
+  9 added `test(` lines minus the 2 that are the rewritten inverted pair. The jury caught
+  this number wrong twice — first "three inverted", then "five new" — which is reason enough
+  to record how it was counted, because a miscount in a coverage claim devalues every other
+  number in the entry.
+- Round 2, from that jury review: a stale ghost in the PROCESS env SHADOWS a live pin in the
+  config file, because `effectiveEnv` is `{ ...parseEnv(file), ...processEnv }`. Falling
+  straight to discovery there silently destroyed the operator's real choice while this entry
+  claimed a valid override wins outright. The file's pin is now used when the effective one
+  is stale and the file's is live. (This also retires an earlier claim that telling the two
+  surfaces apart "needs provenance threaded through the merged env map" — round 2 threaded
+  exactly that. What provenance buys is not a fatal/non-fatal split but the file-pin rescue.)
+  Round 3 then found that `KEY=""`, the shell idiom for clearing a file pin for one
+  invocation, was being read as a stale override and so RESURRECTED the pin it was clearing;
+  an explicitly emptied override is now absent, not stale. Also from that review: `cross_family.stale_overrides_ignored`
+  carries the notice in the JSON, because `task-completed-judge-gate.ts` drops stderr whenever
+  stdout parses as JSON, so a stderr-only notice is invisible to the consumers that matter;
+  and `model-capability-detector/SKILL.md` still documented an absent override as a NAMED
+  ERROR, which is the same doc/code divergence this repo keeps paying for.
+
 ## [5.2.0] - 2026-12-11 - jury artifact digest (XOS-474 producer)
 
 - Append an artifact record to jury JSON: SHA-256 of the exact UTF-8 text embedded in juror prompts, byte count, source mode, and basename-only path (null for inline). Both input modes share one prompt/receipt boundary.

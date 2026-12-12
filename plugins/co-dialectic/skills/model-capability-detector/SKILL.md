@@ -44,7 +44,7 @@ Hence "capability", not just "model".
 1. is the CLI REACHABLE?          asserts an ANSWER, never `command -v`        CAPABILITY
 2. can it ENUMERATE models?       agy: yes   ·   codex: no subcommand          CAPABILITY
 3. which models are ELIGIBLE?     own family only; proxy + routing excluded    MODEL
-4. is a given choice VALID?       against the live list, else named error      MODEL
+4. is a given choice VALID?       against the live list; stale -> discarded + named    MODEL
 5. what EFFORT levels exist?      agy: in the slug · codex: no effort flag     CAPABILITY
 6. what did the CLI ACTUALLY use? codex read-back from its run preamble        CAPABILITY
 ```
@@ -54,7 +54,8 @@ Hence "capability", not just "model".
 **No static model pins.** Not a constant, not a `??` tail, not a "last resort" default. A chain
 that always produces an answer cannot report that it failed — that is exactly how a stale value
 won while the source comment claimed discovery takes precedence. An unresolvable family is a
-named error.
+named error. (A stale OVERRIDE is different and is no longer fatal — see the override table
+below. Unresolvable means discovery itself produced nothing.)
 
 **Reachability means the CLI answers.** A shim whose entire purpose is to announce the tool is
 missing passes `command -v`. Availability is a round-trip whose output is asserted.
@@ -83,8 +84,26 @@ because it shares the prefix.
 | state | behavior |
 | -- | -- |
 | set, model in the live list | HONORED, even if older — naming a model is intent, not staleness |
-| set, model absent | NAMED ERROR with the rejected model and the live alternatives |
+| set, model absent | **DISCARDED and NAMED** (XOS-476). The lane stays reachable: the pin is dropped, the config file's own pin is used if that one is live, else discovery selects. The discarded value is reported in `Lane.ignoredOverrides`, on the jury's stderr, and in `cross_family.stale_overrides_ignored`. It NEVER sets `degraded`. |
 | unset | discovery selects positionally |
+
+**Why an absent model is not a named error (reversed in 5.3.0).** It was one, and it cost four
+live cross-family reviews. The original reasoning — "an override is deliberate operator intent"
+— holds for a pin someone typed into a file they can edit. The ones that bite are ghosts
+inherited in the PROCESS environment at launch: in no file, invisible to a grep across every
+dotfile, unaffected by correcting the config. The operator fixes `.env`, every audit says
+clean, the lane keeps dying. And the override is only ever an optimization over what discovery
+picks from the CLI's own live list, so killing the lane for a stale one spends cross-family
+verification to honour a preference.
+
+A process-env ghost that SHADOWS a valid pin in the config file does not discard it: the file's
+pin is used. Otherwise a stale ghost would silently destroy the operator's real choice.
+
+The honest limit: discovery's pick is a slug the CLI just listed, so it exists and is offered —
+but nothing checks its cost, quota tier or capability. An operator pinning a model for COST or
+POLICY reasons loses that guarantee when their pin goes stale, and a typo'd pin now falls back
+instead of failing. The notice is what makes both recoverable, which is why it is in the JSON
+and not only on stderr.
 
 **Config is written back, and the cache is never an authority.** Resolved choices persist to
 `~/.co-dialectic/.env` (override: `$CO_DIALECTIC_ENV`) for the next process and for
