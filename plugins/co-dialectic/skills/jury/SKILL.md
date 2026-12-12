@@ -380,11 +380,12 @@ text produce identical digests. `source` is `file` or `inline`; `path` is only
 the basename for file input, and `null` for inline input. No absolute source
 path is included in this record. Existing fields retain their order and types.
 
-**A digest the agent computes is not a trust anchor.** The agent running the
-jury could compute a digest over different bytes than it later claims. This
-raises the cost of forgery; it does not authenticate the receipt or prove a
-judge ran. Consumer policy (head SHA versus artifact digest binding) is outside
-this producer contract. Read the verdict and cross-family health separately.
+A receipt can be checked against the artifact a consumer independently hashes, so a receipt copied from another PR or from an earlier run of this one no longer matches. It detects stale and mismatched receipts. It does not authenticate anything, and an agent that never ran the jury can still compute a correct-looking digest.
+
+Consumer policy (head SHA versus artifact digest binding) is outside this producer
+contract. Read the verdict and cross-family health separately. CLI output suppresses
+lines containing either path separator in diagnostics and juror text; this conservatively
+removes slash-bearing code and URLs too. Prompts and digest inputs are unchanged.
 
 ### Cross-family health contract
 

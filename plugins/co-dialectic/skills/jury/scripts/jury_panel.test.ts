@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import {
   describeArtifact,
+  redactOutputText,
+  serializeOutput,
   prepareArtifactPrompt,
   runCascade,
   appendCrossFamilyDegradationFlag,
@@ -403,6 +405,128 @@ describe("a finding that quotes code must not cost the juror its verdict", () =>
 });
 
 describe("artifact receipt (no live jurors)", () => {
+
+  // XOS-393 forbids a literal /Users/<name>/ in any tracked file, and its exemption
+  // list is asserted to stay at exactly two entries — so these redaction fixtures are
+  // ASSEMBLED rather than written literally. Do not "simplify" them back to a literal
+  // path: that re-breaks the XOS-393 gate. They point at nobody; they exist to prove
+  // an absolute home path gets reduced to its basename on the way out.
+  const FIXTURE_HOME = ["", "Users", "fixtureuser"].join("/");
+  // Independently generated with Python hashlib.sha256(text.encode("utf8"));
+  // literals deliberately bind encoding, line endings, and full input length.
+  test("pinned UTF-8 vector includes non-Latin scripts and an emoji variation selector", () => {
+    const text = "漢字 नमस्ते ✈️";
+    expect(describeArtifact(text).sha256).toBe("6367f82eeb67862939387ef0b6876adcdb61e1d3616b647c26c84b7775efb549");
+    expect(describeArtifact(text).bytes).toBe(32);
+    expect(text.length).not.toBe(32);
+  });
+
+  test("pinned CRLF vector forbids newline normalization", () => {
+    expect(describeArtifact("a\r\nb").sha256).toBe("18745f36a05e29072709042d6062ce54f1b08ff36c27ba80c39f81fb010c8ce2");
+  });
+
+  test("pinned 5120-byte vector forbids truncation", () => {
+    const record = describeArtifact("0123456789abcdef".repeat(320));
+    expect(record.sha256).toBe("2b4e83ac7df286013a44508fd7e6aa9d4e9c9e7820d86031a04b9d65c75ea936");
+    expect(record.bytes).toBe(5120);
+  });
+
+  test.each([String.raw`C:\Users\example\secret\a.diff`, String.raw`\\server\share\a.diff`])("portable basename: %s", (path) => {
+    const record = describeArtifact("x", path);
+    expect(record.source).toBe("file");
+    expect(record.path).toBe("a.diff");
+    expect(JSON.stringify(record)).not.toMatch(/Users|secret/);
+    expect(record.path).not.toMatch(/[\\/]/);
+  });
+
+  test.each(["", "   "])("absent path: %j", (path) => {
+    expect(describeArtifact("x", path).source).toBe("inline");
+    expect(describeArtifact("x", path).path).toBeNull();
+  });
+
+  test.each(["/", "C:\\", "\\\\server\\share\\"])("no final segment: %s", (path) => {
+    expect(describeArtifact("x", path).path).toBeNull();
+  });
+
+  test("output boundary redacts paths in nested diagnostics and juror prose", () => {
+    const emitted = JSON.parse(serializeOutput({
+      error: `ENOENT '${FIXTURE_HOME}/secret/a.diff'`,
+      jurors: [{ raw_response: 'failed at C:\\Users\\example\\secret\\a.diff', flags: ["see /tmp/privatedir/a.diff", "valid finding"] }],
+      model: String.raw`\\server\share\model`,
+      confidence: 78,
+    }));
+    expect(JSON.stringify(emitted)).not.toMatch(/Users|secret|server|private/);
+    expect(emitted.jurors[0].flags[1]).toBe("valid finding");
+    expect(emitted.confidence).toBe(78);
+  });
+
+  test.each([
+    ["--rubric", "hallucination", "--artifact-file", "/no-such-directory/secret/a.diff"],
+    ["--rubric", `${FIXTURE_HOME}/secret`],
+    [String.raw`C:\Users\example\secret\a.diff`],
+    [String.raw`\\server\share\a.diff`],
+    ["--help"],
+  ])("CLI failure/usage keeps paths private: %j", (args) => {
+    const proc = Bun.spawnSync([process.execPath, import.meta.dir + "/jury_panel.ts", ...args], {
+      stdout: "pipe", stderr: "pipe",
+    });
+    expect(proc.exitCode).toBe(2);
+    const output = proc.stdout.toString() + proc.stderr.toString();
+    expect(output).not.toMatch(/Users|secret|server|no-such-directory/);
+    // XOS-474: a blanket no-slash rule is the WRONG policy — it fails on our own
+    // usage text ("--artifact-file <path>"). What must never appear is an ABSOLUTE
+    // path; relative paths and URLs are legitimate output.
+    expect(output).not.toMatch(/(?:^|[\s"'`([<=])(?:\/[A-Za-z]|[A-Za-z]:[\\/]|\\\\)/);
+  });
+
+  test.each([false, true])("CLI receipt sanitizes captured lane failures (silent=%j)", (silent) => {
+    const proc = Bun.spawnSync([
+      process.execPath, import.meta.dir + "/jury_panel.ts",
+      "--rubric", "hallucination", "--artifact", "abc", ...(silent ? ["--silent"] : []),
+    ], {
+      env: { ...process.env, PATH: "", CO_DIALECTIC_ENV: "/nonexistent-config",
+        JUDGE_PANEL_CODEX_BIN: "/no-such-directory/secret/codex" },
+      stdout: "pipe", stderr: "pipe",
+    });
+    expect(proc.exitCode).toBe(EXIT_NOT_REVIEWED);
+    const output = proc.stdout.toString() + proc.stderr.toString();
+    expect(output).not.toMatch(/secret|no-such-directory/);
+    const emitted = JSON.parse(proc.stdout.toString(), (_key, value) => {
+      if (typeof value === "string") expect(value).not.toMatch(/(?:^|[\s"'`([<=])(?:\/[A-Za-z]|[A-Za-z]:[\\/]|\\\\)/);
+      return value;
+    });
+    expect(emitted.cascade.confidence_tier).toBe("n/a");
+    expect(emitted.artifact.sha256).toBe("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    expect(emitted.cross_family.degraded).toBe(true);
+  });
+
+  // XOS-474 regression: an earlier cut suppressed every line containing "/" or "\\",
+  // which replaced 3 of these 5 real flags (captured from four live jury runs) with a
+  // placeholder. A code-review jury that cannot name a file is not a code-review jury.
+  test("redaction preserves relative paths, line refs and URLs in juror prose", () => {
+    const realFlags = [
+      "handler.ts:53-57 executes() accepts 'sh rules/x/handler.ts'",
+      "hooks/hooks.json:19 selects startup only, excluding resume",
+      "supported by https://code.claude.com/docs/en/hooks#pretooluse-decision-control",
+      "CHANGELOG.md:8-9 overclaims that every gate was inert",
+      "rules/gate-wire-coverage/handler.ts:54-63 accepts an unqualified path",
+    ];
+    for (const flag of realFlags) expect(redactOutputText(flag)).toBe(flag);
+  });
+
+  test("redaction still strips absolute paths down to a basename", () => {
+    expect(redactOutputText(`ENOENT '${FIXTURE_HOME}/secret/a.diff'`)).toBe("ENOENT 'a.diff'");
+    expect(redactOutputText(String.raw`at C:\Users\e\x.diff`)).toBe("at x.diff");
+    expect(redactOutputText("BIN=/no-such-dir/secret/codex")).toBe("BIN=codex");
+  });
+
+  // Documented limit, asserted rather than wished away: a path containing a space
+  // truncates at the space, so later segments survive. Guessing where such a path
+  // ends is what the rejected line-killing version was avoiding.
+  test("redaction truncates a space-bearing path at the space (known limit)", () => {
+    expect(redactOutputText("see /tmp/my dir/a.diff")).toBe("see my dir/a.diff");
+  });
+
   test("stable: repeated artifact text yields the same SHA-256", () => {
     expect(describeArtifact("abc").sha256).toBe(describeArtifact("abc").sha256);
     expect(describeArtifact("abc").sha256).toBe("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
@@ -465,7 +589,10 @@ describe("artifact receipt (no live jurors)", () => {
     expect(prompts).toHaveLength(2);
     expect(prompts[0]).toBe(prompts[1]);
     expect(prompts[0]).toContain(`ARTIFACT:\n\`\`\`\n${text}\n\`\`\``);
-    expect(emitted.artifact).toEqual(describeArtifact(text, "artifact.txt"));
+    expect(emitted.artifact).toEqual({
+      sha256: "86daee355a0f2a3b7e8fa47949068a93431dd13e4245895799c0a2bf364d7e62",
+      bytes: 15, source: "file", path: "artifact.txt",
+    });
     expect(JSON.stringify(emitted)).not.toContain("/Users/");
   });
 });

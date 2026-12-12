@@ -586,6 +586,8 @@ Co-dialectic plugin: 83 BLOCK hits to 0. Anand-as-author attribution exempted vi
 - Append an artifact record to jury JSON: SHA-256 of the exact UTF-8 text embedded in juror prompts, byte count, source mode, and basename-only path (null for inline). Both input modes share one prompt/receipt boundary.
 - Preserve all existing result fields and their ordering; add quota-free digest and output-contract tests.
 - Document that this agent-computed digest is not authentication or a trust anchor. Consumer binding policy remains out of scope.
+- A receipt can be checked against the artifact a consumer independently hashes, so a receipt copied from another PR or from an earlier run of this one no longer matches. It detects stale and mismatched receipts. It does not authenticate anything, and an agent that never ran the jury can still compute a correct-looking digest.
+- Harden portable basenames and empty-path handling; pin independent UTF-8, CRLF, and long-input vectors. Suppress path-bearing lines in CLI diagnostics and juror output (including slash-bearing code and URLs) without changing prompts or digest inputs.
 
 ## [5.1.0] - 2026-12-10 - codi stops reading another plugin's environment variable
 

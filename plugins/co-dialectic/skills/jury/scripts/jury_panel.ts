@@ -43,7 +43,7 @@ import {
   unlinkSync,
 } from "fs";
 import { homedir, tmpdir } from "os";
-import { join, basename } from "path";
+import { join } from "path";
 import { createHash } from "node:crypto";
 import {
   detectCapabilities,
@@ -349,11 +349,14 @@ export interface ArtifactRecord {
 
 /** Hash the UTF-8 artifact text, never re-read its source file. */
 export function describeArtifact(text: string, artifactFile: string | null = null): ArtifactRecord {
+  const hasFile = artifactFile !== null && artifactFile.trim().length > 0;
+  // Both separators matter regardless of the host OS. Never emit a directory.
+  const leaf = hasFile ? artifactFile!.split(/[\\/]/).at(-1) : null;
   return {
     sha256: createHash("sha256").update(text, "utf8").digest("hex"),
     bytes: Buffer.byteLength(text, "utf8"),
-    source: artifactFile === null ? "inline" : "file",
-    path: artifactFile === null ? null : basename(artifactFile),
+    source: hasFile ? "file" : "inline",
+    path: leaf?.trim() && !/[\\/]/.test(leaf) ? leaf : null,
   };
 }
 
@@ -1210,11 +1213,53 @@ export async function runCascade(
   };
 }
 
+/**
+ * Redact ABSOLUTE paths from emitted strings, boundary-anchored, to their basename.
+ *
+ * The risk is a username and local filesystem layout reaching a public PR body. The
+ * cost to avoid is destroying the output's value. Two earlier cuts erred in opposite
+ * directions, both measured against real juror flags from four live runs:
+ *   - suppressing every line containing `/` or `\` replaced 3 of 5 real flags with a
+ *     placeholder, including "hooks/hooks.json:19 selects startup only" and a docs
+ *     URL. A code-review jury that cannot name a file is not a code-review jury.
+ *   - an unanchored absolute-path pattern ate relative paths too, turning
+ *     "rules/x/handler.ts" into "ruleshandler.ts" and mangling "https://...".
+ *
+ * Anchoring the root to a token boundary fixes both: a mid-token "/" (as in
+ * "rules/x/handler.ts") and the "//" inside "https://" are never match starts.
+ * Absolute paths collapse to their final segment — the useful half, minus location.
+ *
+ * Known limit, inherited and deliberate: a path containing spaces truncates at the
+ * first space, so its later segments survive. Guessing where such a path ends is the
+ * problem the line-killing version was avoiding, and it is the wrong trade.
+ *
+ * Apply only when emitting; the prompt, hash and internal verdict stay intact.
+ */
+const ABSOLUTE_PATH =
+  /(^|[\s"'`([<=])((?:\/|[A-Za-z]:[\\/]|\\\\[^\s\\/]+[\\/])[^\s"'`)\]>,;]*)/g;
+
+export function redactOutputText(text: string): string {
+  // Existing confidence-tier sentinel is not a path.
+  if (text === "n/a") return text;
+  return text.replace(ABSOLUTE_PATH, (_m, pre: string, path: string) => {
+    if (path === "/" ) return pre + path;
+    const leaf = path.split(/[\\/]/).filter(Boolean).at(-1) ?? "";
+    return pre + (leaf || "[redacted path]");
+  });
+}
+
+export function serializeOutput(value: unknown, pretty = false): string {
+  return JSON.stringify(value, (_key, item) =>
+    typeof item === "string" ? redactOutputText(item) : item,
+    pretty ? 2 : undefined,
+  );
+}
+
 // ─── CLI argument parsing ───────────────────────────────────────────────────
 
 function printUsageError(msg: string): never {
   process.stderr.write(
-    `jury_panel.ts: ${msg}\n\n` +
+    `jury_panel.ts: ${redactOutputText(msg)}\n\n` +
       "Usage: bun run jury_panel.ts --rubric <slug> (--artifact <text> | --artifact-file <path>)\n" +
       "                                  [--rubric-text <text>] [--tiebreaker <model>]\n" +
       "                                  [--persona <name(s)>]\n" +
@@ -1228,7 +1273,7 @@ function printUsageError(msg: string): never {
       "                     spec-coherence   → Jeff Dean\n" +
       "                     prompt-quality   → Shreyas Doshi\n" +
       "                     prompt-sharpen   → Shreyas Doshi\n" +
-      "                     hallucination / flattery / patent-safety → none\n",
+      "                     hallucination, flattery, patent-safety → none\n",
   );
   process.exit(2);
 }
@@ -1310,9 +1355,9 @@ async function main(): Promise<number> {
     } catch (e: unknown) {
       const msg = e instanceof Error ? e.message : String(e);
       process.stderr.write(
-        JSON.stringify({
+        serializeOutput({
           version: VERSION,
-          error: `failed to read --artifact-file: ${msg}`,
+          error: `failed to read --artifact-file; check that the file exists and is readable.\n${msg}`,
         }) + "\n",
       );
       return 2;
@@ -1321,7 +1366,7 @@ async function main(): Promise<number> {
   if (artifact === null) {
     // Should be unreachable due to parseArgs validation.
     process.stderr.write(
-      JSON.stringify({ version: VERSION, error: "no artifact provided" }) + "\n",
+      serializeOutput({ version: VERSION, error: "no artifact provided" }) + "\n",
     );
     return 2;
   }
@@ -1339,7 +1384,7 @@ async function main(): Promise<number> {
   } catch (e: unknown) {
     const msg = e instanceof Error ? e.message : String(e);
     process.stderr.write(
-      JSON.stringify({ version: VERSION, error: msg }) + "\n",
+      serializeOutput({ version: VERSION, error: msg }) + "\n",
     );
     return 2;
   }
@@ -1355,9 +1400,7 @@ async function main(): Promise<number> {
     }
   }
 
-  const json = args.silent
-    ? JSON.stringify(result)
-    : JSON.stringify(result, null, 2);
+  const json = serializeOutput(result, !args.silent);
   process.stdout.write(json + "\n");
 
   const code = exitCodeFor(result);
@@ -1380,7 +1423,7 @@ if (import.meta.main) {
     .catch((err: unknown) => {
       const msg = err instanceof Error ? err.message : String(err);
       process.stderr.write(
-        JSON.stringify({ version: VERSION, error: `uncaught: ${msg}` }) + "\n",
+        serializeOutput({ version: VERSION, error: `uncaught: ${msg}` }) + "\n",
       );
       process.exit(2);
     });
