@@ -197,6 +197,10 @@ export interface Lane {
   /** Empty for account-default: callers MUST NOT turn the read-back into a model flag. */
   modelArgs?: { cheapest: string[]; mostCapable: string[] };
   error?: DetectionError;
+  /** Overrides that named a model the CLI no longer offers. The lane stays REACHABLE and
+   * discovery supplies the model; this records what was discarded so the operator can see
+   * their config is stale without the review being the thing that pays for it. */
+  ignoredOverrides?: string[];
 }
 export interface CapabilityReport {
   status: 'full' | 'degraded' | 'error';
@@ -317,20 +321,35 @@ async function detectLane(family: FamilyDefinition, io: DetectorIO, env: Environ
     }
     const candidates = parseGeminiModelCandidates(result.stdout, family);
     const available = candidates.map((candidate) => candidate.slug);
-    // An override is deliberate operator intent, never a fallback or a cached choice.
+    // A VALID override is deliberate operator intent and still wins outright.
+    //
+    // A STALE one is not intent, and treating it as intent cost four live cross-family
+    // reviews (XOS-476). The original rule assumed an override is something an operator
+    // typed into a file they can edit. The ones that actually bite are ghosts inherited in
+    // the PROCESS environment at launch: present in no file, invisible to a grep of every
+    // dotfile, and unaffected by correcting the config -- so the operator fixes it, the
+    // audit says clean, and the lane keeps dying. Meanwhile the override was only ever an
+    // optimization over a default the CLI supplies correctly, so taking the lane down for
+    // it trades the whole point (cross-family verification) for a preference.
+    //
+    // So: name it, discard it, and let discovery pick. The lane stays reachable, which
+    // means it does NOT set `degraded` -- a stale preference must not read as a dead lane.
     const picks: Record<string, string> = {};
+    const ignoredOverrides: string[] = [];
     for (const tier of ['cheapest', 'mostCapable'] as const) {
       const key = family.overrideKeys?.[tier];
-      const override = key ? env[key] : undefined;
+      let override = key ? env[key] : undefined;
       if (override !== undefined && !available.includes(override)) {
-        return down('INVALID_MODEL_OVERRIDE', `${key} rejected ${JSON.stringify(override)}. Available: ${available.join(', ') || '(none)'}`);
+        ignoredOverrides.push(`${key}=${override} is not in the live ${family.bin} lineup; ignored in favour of discovery`);
+        override = undefined;
       }
       const pick = override ?? selectLatestGeminiModel(candidates, tier, family.order);
       if (!pick) return down('MODEL_DISCOVERY_EMPTY', `no eligible TAB-separated models from ${family.bin}. Available: (none)`);
       picks[tier] = pick;
     }
     return { ...lane, reachable: true, cheapest: picks.cheapest, mostCapable: picks.mostCapable,
-      modelArgs: { cheapest: ['--model', picks.cheapest], mostCapable: ['--model', picks.mostCapable] } };
+      modelArgs: { cheapest: ['--model', picks.cheapest], mostCapable: ['--model', picks.mostCapable] },
+      ignoredOverrides: ignoredOverrides.length > 0 ? ignoredOverrides : undefined };
   } catch (error) { return down('CLI_UNAVAILABLE', String(error)); }
 }
 

@@ -56,15 +56,47 @@ describe('capability discovery', () => {
     expect(f.calls).toHaveLength(2);
     expect(f.calls[0]).toEqual(['agy', 'models']);
   });
-  test('stale override is a named lane error containing rejected model and live options', async () => {
+  // XOS-476. INVERTED deliberately: this asserted that a stale override takes the lane DOWN.
+  // That rule assumed an override is something an operator typed into a file they can edit.
+  // The ones that bite are ghosts inherited in the process env at launch -- in no file,
+  // invisible to a grep of every dotfile, unaffected by fixing the config. It cost four live
+  // cross-family reviews, each time trading the entire point of the panel for a preference
+  // the CLI supplies correctly by itself. A stale override is now named and discarded.
+  test('stale override is ignored in favour of discovery, and the lane stays up', async () => {
     const f = fixture();
     f.opts.env!.GEMINI_CLI_DEFAULT_MODEL = 'gemini-3.1-flash-lite-preview';
     const report = await detectCapabilities(f.opts);
-    expect(report.status).toBe('degraded');
-    expect(report.downLanes[0].family).toBe('google');
-    expect(report.downLanes[0].error?.name).toBe('INVALID_MODEL_OVERRIDE');
-    expect(report.downLanes[0].error?.message).toContain('gemini-3.1-flash-lite-preview');
-    for (const slug of parseGeminiModelCandidates(lineup).map((x) => x.slug)) expect(report.downLanes[0].error?.message).toContain(slug);
+    expect(report.status).toBe('full');
+    expect(report.downLanes).toHaveLength(0);
+    const google = report.lanes.find((lane) => lane.family === 'google')!;
+    expect(google.reachable).toBe(true);
+    // discovery picked, not the stale pin
+    expect(google.cheapest).not.toBe('gemini-3.1-flash-lite-preview');
+    expect(parseGeminiModelCandidates(lineup).map((x) => x.slug)).toContain(google.cheapest!);
+    // and it is NOT silent -- the operator has to be able to see their config is stale
+    expect(google.ignoredOverrides?.join(' ')).toContain('gemini-3.1-flash-lite-preview');
+    expect(google.ignoredOverrides?.join(' ')).toContain('GEMINI_CLI_DEFAULT_MODEL');
+  });
+
+  test('a VALID override still wins outright and records nothing as ignored', async () => {
+    const f = fixture();
+    f.opts.env!.GEMINI_CLI_DEFAULT_MODEL = 'gemini-11-amber-standard';
+    const report = await detectCapabilities(f.opts);
+    const google = report.lanes.find((lane) => lane.family === 'google')!;
+    expect(google.cheapest).toBe('gemini-11-amber-standard');
+    expect(google.ignoredOverrides).toBeUndefined();
+  });
+
+  test('both tiers stale: both named, both fall back, lane still up', async () => {
+    const f = fixture();
+    f.opts.env!.GEMINI_CLI_DEFAULT_MODEL = 'gemini-3.1-flash-lite-preview';
+    f.opts.env!.GEMINI_CLI_PREMIUM_MODEL = 'gemini-3.1-pro-preview';
+    const report = await detectCapabilities(f.opts);
+    expect(report.status).toBe('full');
+    const google = report.lanes.find((lane) => lane.family === 'google')!;
+    expect(google.ignoredOverrides).toHaveLength(2);
+    expect(google.cheapest).not.toBe('gemini-3.1-flash-lite-preview');
+    expect(google.mostCapable).not.toBe('gemini-3.1-pro-preview');
   });
   test('valid older operator overrides are honored for both tiers', async () => {
     const f = fixture();
@@ -142,11 +174,22 @@ describe('session cache and config ownership', () => {
     expect(report.status).toBe('error');
     expect(report.lanes.every((x) => x.cheapest === undefined)).toBe(true);
   });
-  test('file operator override is validated; process override takes precedence', async () => {
+  // XOS-476: the first assertion here also inverted. A stale override is treated the same
+  // whichever surface it came from -- file or process env. Making a FILE one fatal while a
+  // PROCESS one falls back is tempting (a file override really is something the operator
+  // typed and can see), but it needs provenance threaded through the merged env map to buy
+  // a distinction that does not change the right answer: either way the override is a
+  // preference, the CLI default is correct, and killing cross-family review over last
+  // quarter's model name is the same bad trade. Uniform beats clever.
+  test('stale file override is ignored too; process override still takes precedence', async () => {
     const f = fixture('GEMINI_CLI_DEFAULT_MODEL=gemini-obsolete\n');
-    expect((await detectCapabilities(f.opts)).downLanes[0].error?.name).toBe('INVALID_MODEL_OVERRIDE');
+    const stale = await detectCapabilities(f.opts);
+    expect(stale.downLanes).toHaveLength(0);
+    expect(stale.lanes[0].cheapest).not.toBe('gemini-obsolete');
+    expect(stale.lanes[0].ignoredOverrides?.join(' ')).toContain('gemini-obsolete');
     const fresh = { ...f.opts, env: { ...f.opts.env, GEMINI_CLI_DEFAULT_MODEL: 'gemini-11-amber-standard' } };
     expect((await detectCapabilities(fresh)).lanes[0].cheapest).toBe('gemini-11-amber-standard');
+    // the detector still never rewrites an operator's own line
     expect(f.content()).toContain('GEMINI_CLI_DEFAULT_MODEL=gemini-obsolete');
   });
   test('write-back preserves operator assignments, comments and hand-edited cache keys', async () => {

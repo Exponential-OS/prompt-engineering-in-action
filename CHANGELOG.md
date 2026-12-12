@@ -581,6 +581,42 @@ Co-dialectic plugin: 83 BLOCK hits to 0. Anand-as-author attribution exempted vi
 
 ---
 
+## [5.3.0] - 2026-12-12 - a stale model override is a stale preference, not a dead lane (XOS-476)
+
+- **A model override naming a model the CLI no longer offers is now named and discarded, and
+  the lane stays up.** It used to take the whole family lane down with
+  `INVALID_MODEL_OVERRIDE`, which set `cross_family.degraded` and made the jury refuse to
+  issue a verdict at all. That cost four live cross-family reviews.
+- The old rule's comment stated the reasoning: *"An override is deliberate operator intent,
+  never a fallback or a cached choice."* That assumption is what broke. It holds for an
+  override an operator typed into a file they can edit. The ones that actually bite are
+  ghosts inherited in the **process environment at launch** — present in no file, invisible
+  to a grep across every dotfile and LaunchAgent, and completely unaffected by correcting
+  the config. So the operator fixes `.env`, every audit reports clean, and the lane keeps
+  dying anyway. Observed values: `gemini-3.1-flash-lite-preview` /
+  `gemini-3.1-pro-preview`, months stale, matching neither the current `.env` nor its backup.
+- And the trade was always wrong: the override is only ever an *optimization* over a default
+  the CLI supplies correctly by itself. Killing the lane for a stale one spends the entire
+  point of the panel — cross-family verification — to honour a preference. Falling back to a
+  model just enumerated from the CLI and validated against it is not fail-open, it is
+  self-healing.
+- A VALID override still wins outright and is untouched. Behaviour is uniform across
+  surfaces: a stale override in the `.env` file is handled the same way as one in the
+  process env. Making the file case fatal and the process case recoverable would need
+  provenance threaded through the merged env map to buy a distinction that does not change
+  the right answer.
+- It is not silent. `Lane.ignoredOverrides` records each discarded override, and the jury
+  writes `[jury] stale override ignored: <KEY>=<value> is not in the live <bin> lineup;
+  ignored in favour of discovery` to stderr — the operator's config is still wrong and only
+  they can clear it. A discarded preference does NOT set `degraded`, because a stale
+  preference must not read to a consumer as a dead lane.
+- Verified end-to-end with the real stale values live in the environment, not a fixture: the
+  detector returns `status: full` with zero down lanes and google resolving to
+  `gemini-4-hydrogen-low` / `gemini-4-neon-high`, and a real jury cascade returns 2 families,
+  `degraded: false`, exit 0, with both overrides named on stderr.
+- Three tests that encoded the old fatal behaviour are INVERTED IN PLACE with their
+  rationale rather than deleted, so the reversal is a recorded decision. 326/0 suite.
+
 ## [5.2.0] - 2026-12-11 - jury artifact digest (XOS-474 producer)
 
 - Append an artifact record to jury JSON: SHA-256 of the exact UTF-8 text embedded in juror prompts, byte count, source mode, and basename-only path (null for inline). Both input modes share one prompt/receipt boundary.

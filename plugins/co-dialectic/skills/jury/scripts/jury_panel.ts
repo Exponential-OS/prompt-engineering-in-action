@@ -161,6 +161,10 @@ async function googleLane(): Promise<Lane> {
       if (!lane.error) throw new Error("Unreachable google lane has no detection error");
       throw Object.assign(new Error(lane.error.message), lane.error);
     }
+    // A stale override no longer kills the lane (XOS-476), but it must not go silent either:
+    // the operator's config is wrong and only they can clear it. Once per process, because
+    // the lane promise is cached.
+    for (const note of lane.ignoredOverrides ?? []) process.stderr.write(`[jury] stale override ignored: ${note}\n`);
     return lane;
   })();
 }
