@@ -1,4 +1,5 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test, spyOn } from "bun:test";
+import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -17,6 +18,14 @@ import {
   CODEX_ACCOUNT_DEFAULT,
   EXIT_OK,
   EXIT_NOT_REVIEWED,
+  openRouterFamily,
+  openRouterDataPolicyAllows,
+  isFreeOpenRouterModel,
+  groupFreeOpenRouterModels,
+  createOpenRouterDiscovery,
+  resolveOpenRouterKey,
+  runOpenRouter,
+  type OpenRouterCandidate,
   type JurorResult,
   type Verdict,
 } from "./jury_panel.ts";
@@ -170,6 +179,246 @@ describe("computeCrossFamily", () => {
     expect(health.degraded).toBe(false);
     expect(health.distinct_families_returned).toBe(2);
     expect(health.down_lanes).toEqual([]);
+  });
+});
+
+// Stage A fixtures use explicit policy evidence. The real public catalog does
+// not currently supply it: that separate fixture must fail closed below.
+function freeModel(id: string, extra: Partial<OpenRouterCandidate> = {}): OpenRouterCandidate {
+  return { id, pricing: { prompt: "0", completion: "0" },
+    data_policy: { trains_on_input: false }, ...extra };
+}
+
+describe("OpenRouter discovery and policy boundary", () => {
+  test("explicit family, then author, outrank the slug prefix; family names normalize", () => {
+    expect(openRouterFamily(freeModel("host/model", { family: " Lab-A ", author: "lab-b" }))).toBe("lab-a");
+    expect(openRouterFamily(freeModel("host/model", { author: "lab-b" }))).toBe("lab-b");
+    expect(openRouterFamily(freeModel("NVIDIA/model:free"))).toBe("nvidia");
+    expect(openRouterFamily(freeModel("model", { family: "lab-a" }))).toBe("lab-a");
+    expect(openRouterFamily(freeModel("lab/model", { family: " ", author: null }))).toBe("lab");
+  });
+
+  test("unknown family and router aliases cannot become a second juror family", () => {
+    for (const id of ["orphan:free", "/orphan:free", "lab/", "openrouter/free"]) {
+      const result = groupFreeOpenRouterModels([freeModel("lab/one"), freeModel(id)]);
+      expect(result.reachable).toBe(false);
+      expect(result.excluded).toContainEqual({ model: id, reason: "unknown_family" });
+      expect(result.down_lane?.reason).toContain("need 2");
+    }
+  });
+
+  test("same-family variants never satisfy two-family discovery; grouping is pure", () => {
+    const input = [freeModel("lab/one"), freeModel("lab/two")];
+    const before = structuredClone(input);
+    const result = groupFreeOpenRouterModels(input);
+    expect(Object.keys(result.byFamily)).toEqual(["lab"]);
+    expect(result.byFamily.lab).toHaveLength(2);
+    expect(result.reachable).toBe(false);
+    expect(input).toEqual(before);
+    const healthy = groupFreeOpenRouterModels([...input, freeModel("other/three")]);
+    expect(healthy.reachable).toBe(true);
+    expect(healthy.down_lane).toBeNull();
+  });
+
+  test("free suffix or verified zero cost, never missing/malformed rates or request fees", () => {
+    expect(isFreeOpenRouterModel({ id: "lab/one:free" })).toBe(true);
+    expect(isFreeOpenRouterModel(freeModel("lab/one"))).toBe(true);
+    for (const pricing of [undefined, {}, { prompt: "", completion: "0" },
+      { prompt: null, completion: "0" }, { prompt: "0", completion: "0.1" },
+      { prompt: "0", completion: "0", request: "1" }]) {
+      expect(isFreeOpenRouterModel({ id: "lab/one", pricing })).toBe(false);
+    }
+  });
+
+  test("training policy is a shared free/paid predicate; unknown is excluded too", () => {
+    for (const pricing of [{ prompt: "0", completion: "0" }, { prompt: "1", completion: "2" }]) {
+      expect(openRouterDataPolicyAllows(freeModel("lab/model", { pricing }))).toBe(true);
+      for (const data_policy of [undefined, {}, { trains_on_input: true },
+        { trains_on_input: "false" }, { trains_on_input: null }]) {
+        expect(openRouterDataPolicyAllows(freeModel("lab/model", { pricing, data_policy }))).toBe(false);
+      }
+    }
+    const result = groupFreeOpenRouterModels([
+      freeModel("lab/one"), freeModel("other/two", { data_policy: { trains_on_input: true } }),
+    ]);
+    expect(result.reachable).toBe(false);
+    expect(result.byFamily.other).toBeUndefined();
+    expect(result.down_lane?.reason).toContain("privacy exclusion");
+  });
+
+  test("live catalog projection has no policy evidence and must degrade, not invent it", () => {
+    // Projection of the actual GET https://openrouter.ai/api/v1/models response,
+    // read 2026-12-14 via web (shell DNS unavailable). Only id/pricing retained;
+    // family/author/data_policy were absent, NOT removed from these entries.
+    const liveResponse = { data: [
+      { id: "meta/muse-ember-1.1:free", pricing: { prompt: "0", completion: "0" } },
+      { id: "nvidia/nemotron-3-ultra-550b-a55b:free", pricing: { prompt: "0", completion: "0" } },
+      { id: "qwen/qwen4-35b-a3b", pricing: { prompt: "0.000000024", completion: "0.000000144", input_cache_read: "0.0000000012" } },
+    ] };
+    const result = groupFreeOpenRouterModels(liveResponse.data);
+    expect(result.reachable).toBe(false);
+    expect(result.byFamily).toEqual({});
+    expect(result.excluded).toEqual([
+      { model: "meta/muse-ember-1.1:free", reason: "privacy_exclusion" },
+      { model: "nvidia/nemotron-3-ultra-550b-a55b:free", reason: "privacy_exclusion" },
+    ]);
+    expect(result.down_lane?.reason).toContain("privacy exclusion");
+  });
+});
+
+describe("OpenRouter per-process discovery cache", () => {
+  test("coalesces concurrent discovery and expires exactly at the configured TTL", async () => {
+    let now = 0;
+    let calls = 0;
+    const discover = createOpenRouterDiscovery({ now: () => now,
+      env: { JURY_OPENROUTER_DISCOVERY_TTL_S: "2" },
+      fetch: async (url) => {
+        expect(url).toBe("https://openrouter.ai/api/v1/models");
+        calls++;
+        return Response.json({ data: [freeModel("one/model"), freeModel("two/model")] });
+      },
+    });
+    const [a, b] = await Promise.all([discover(), discover()]);
+    expect(calls).toBe(1);
+    expect(a).toEqual(b);
+    expect(a.reachable).toBe(true);
+    a.byFamily = {}; // Callers cannot corrupt the stored catalog.
+    now = 1999;
+    expect((await discover()).reachable).toBe(true);
+    expect(Object.keys((await discover()).byFamily)).toHaveLength(2);
+    expect(calls).toBe(1);
+    now = 2000;
+    await discover();
+    expect(calls).toBe(2);
+  });
+
+  test.each([undefined, "bad", "-1", "Infinity"])("default 300-second TTL also bounds cached failures (%s)", async (ttl) => {
+    let now = 0;
+    let calls = 0;
+    const discover = createOpenRouterDiscovery({ now: () => now,
+      env: { JURY_OPENROUTER_DISCOVERY_TTL_S: ttl },
+      fetch: async () => { calls++; return new Response("unavailable", { status: 503 }); },
+    });
+    expect((await discover()).down_lane?.reason).toContain("503");
+    now = 299999;
+    await discover();
+    expect(calls).toBe(1);
+    now = 300000;
+    await discover();
+    expect(calls).toBe(2);
+  });
+
+  test("zero TTL disables reuse, malformed responses report failure", async () => {
+    let calls = 0;
+    const discover = createOpenRouterDiscovery({ env: { JURY_OPENROUTER_DISCOVERY_TTL_S: "0" },
+      fetch: async () => { calls++; return Response.json({ models: [] }); },
+    });
+    expect((await discover()).down_lane?.reason).toContain("data array");
+    await discover();
+    expect(calls).toBe(2);
+  });
+});
+
+describe("OpenRouter credentials and juror contract", () => {
+  test("key precedence and optional workspace file (including missing file)", () => {
+    const directory = mkdtempSync(join(tmpdir(), "jury-openrouter-env-"));
+    const path = join(directory, ".env");
+    try {
+      writeFileSync(path, 'OPENROUTER_API_KEY="workspace-key"\n');
+      const env = { OPENROUTER_API_KEY: "process-key", CYBORG_WORKSPACE_ENV: path };
+      expect(resolveOpenRouterKey(env, { OPENROUTER_API_KEY: "plugin-key" })).toBe("process-key");
+      expect(resolveOpenRouterKey({ ...env, OPENROUTER_API_KEY: undefined }, { OPENROUTER_API_KEY: "plugin-key" })).toBe("plugin-key");
+      expect(resolveOpenRouterKey({ CYBORG_WORKSPACE_ENV: path }, {})).toBe("workspace-key");
+      expect(resolveOpenRouterKey({ CYBORG_WORKSPACE_ENV: join(directory, "absent") }, {})).toBeUndefined();
+    } finally { rmSync(directory, { recursive: true, force: true }); }
+  });
+
+  test("authenticated completion preserves explicit family and actual token usage; policy cannot be overridden", async () => {
+    const result = await runOpenRouter(freeModel("host/model", { author: "lab" }), "review", {
+      key: "fixture-key",
+      fetch: async (url, init) => {
+        expect(url).toBe("https://openrouter.ai/api/v1/chat/completions");
+        expect(init.method).toBe("POST");
+        expect(new Headers(init.headers).get("Authorization")).toBe("Bearer fixture-key");
+        expect(JSON.parse(String(init.body))).toEqual({ model: "host/model",
+          messages: [{ role: "user", content: "review" }], stream: false,
+          provider: { data_collection: "deny" } });
+        return Response.json({ choices: [{ message: { content: '{"verdict":"pass","confidence":91,"flags":[]}' } }],
+          usage: { prompt_tokens: 12, completion_tokens: 9 } });
+      },
+    });
+    expect(result).toMatchObject({ model: "host/model", family: "lab", verdict: "pass", confidence: 91,
+      tokens_in: 12, tokens_out: 9, error: null, flags: [] });
+    expect(result.latency_ms).toBeGreaterThanOrEqual(0);
+    expect(result.raw_response).toContain('"verdict":"pass"');
+  });
+
+  test("unsafe candidate is rejected before transmitting a prompt", async () => {
+    let calls = 0;
+    const result = await runOpenRouter(freeModel("lab/model", { data_policy: { trains_on_input: true } }), "private", {
+      key: "fixture-key", fetch: async () => { calls++; return Response.json({}); },
+    });
+    expect(calls).toBe(0);
+    expect(result.flags).toContain("OPENROUTER_PRIVACY_EXCLUSION");
+  });
+
+  test.each([401, 429, 503])("HTTP %i is an unreachable juror without leaking the error body", async (status) => {
+    const result = await runOpenRouter("lab/model:free", "private", { key: "fixture-key",
+      fetch: async () => new Response("secret echoed body", { status }),
+    });
+    expect(result.verdict).toBe("error");
+    expect(result.error).toContain(String(status));
+    expect(result.family).toBe("lab");
+    expect(JSON.stringify(result)).not.toContain("secret echoed body");
+  });
+
+  test("missing credentials and unknown family make no network call", async () => {
+    let calls = 0;
+    const fetch = async () => { calls++; return Response.json({}); };
+    expect((await runOpenRouter("lab/model", "review", { key: "", fetch })).flags).toContain("OPENROUTER_NOT_CONFIGURED");
+    expect((await runOpenRouter("orphan", "review", { key: "fixture-key", fetch })).flags).toContain("OPENROUTER_UNKNOWN_FAMILY");
+    expect(calls).toBe(0);
+  });
+
+  test("network failure, invalid JSON, API error and missing completion all return error jurors", async () => {
+    for (const fetch of [
+      async (): Promise<Response> => { throw new Error("private transport detail"); },
+      async () => new Response("invalid json"),
+      async () => Response.json({ error: { message: "private provider detail" } }),
+      async () => Response.json({ choices: [] }),
+    ]) {
+      const result = await runOpenRouter("lab/model", "review", { key: "fixture-key", fetch });
+      expect(result.verdict).toBe("error");
+      expect(result.confidence).toBe(0);
+      expect(result.error).not.toBeNull();
+      expect(JSON.stringify(result)).not.toContain("private");
+    }
+  });
+
+  test.each(["fetch", "body"])("mocked slow %s times out using the existing lane timeout and aborts", async (phase) => {
+    const realSetTimeout = globalThis.setTimeout;
+    const delays: number[] = [];
+    const timer = spyOn(globalThis, "setTimeout").mockImplementation(((callback: () => void, delay: number) => {
+      delays.push(delay);
+      return realSetTimeout(callback, 5);
+    }) as typeof setTimeout);
+    let signal: AbortSignal | null | undefined;
+    try {
+      const result = await runOpenRouter("lab/model:free", "review", { key: "fixture-key",
+        fetch: async (_url, init) => {
+          signal = init.signal;
+          if (phase === "fetch") return new Promise<Response>(() => {});
+          return new Response(new ReadableStream({ start() {} }));
+        },
+      });
+      expect(result.verdict).toBe("timeout");
+      expect(result.flags).toContain("OPENROUTER_TIMEOUT");
+      expect(result.confidence).toBe(0);
+      expect(signal?.aborted).toBe(true);
+      expect(delays).toHaveLength(1);
+      expect(delays[0]).toBe(Number(result.error?.match(/after (\d+)s/)?.[1]) * 1000);
+      expect(delays[0]).toBeGreaterThan(0);
+    } finally { timer.mockRestore(); }
   });
 });
 

@@ -251,6 +251,9 @@ grep -q "^\#\# \[${PLG_VER}\]" CHANGELOG.md 2>/dev/null \
 # Patterns must be path-like (tilde-anchored or specific known WIP dirs) to
 # avoid false positives on generic prose like "brain layer" or "WIP/specs/".
 # waky-waky auto-excluded via --exclude-dir: full hook-callback refactor tracked at anand-career-os#27
+# XOS-521 approved spec explicitly permits ONE optional workspace-env fallback.
+# Exempt only that exact declaration, not the file or arbitrary substrate paths.
+# jury_panel.test.ts verifies key precedence and operation with the file absent.
 DECISION2_ALL=$(grep -rn \
     --exclude-dir=waky-waky \
     -e '~/cyborg/' \
@@ -265,6 +268,7 @@ DECISION2_ALL=$(grep -rn \
     plugins/co-dialectic/skills/ 2>/dev/null \
     | grep -v '^Binary' \
     | grep -v 'never references\|does not reference\|must not reference\|❌\|Forbidden\|forbidden' \
+    | grep -vE '^plugins/co-dialectic/skills/jury/scripts/jury_panel\.ts:[0-9]+:  const configured = env\.CYBORG_WORKSPACE_ENV \?\? "~/anand-career-os/\.env";$' \
     || true)
 DECISION2_COUNT=$(echo "$DECISION2_ALL" | grep -c . || true)
 DECISION2=$(echo "$DECISION2_ALL" | head -5)

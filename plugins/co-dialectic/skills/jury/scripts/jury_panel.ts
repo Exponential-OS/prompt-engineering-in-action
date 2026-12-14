@@ -225,6 +225,233 @@ const CONFIDENCE_THRESHOLD = parseInt(
 const CALL_TIMEOUT_S = parseInt(ENV_FILE["JUDGE_PANEL_TIMEOUT_S"] ?? "120", 10);
 const CALL_TIMEOUT_MS = CALL_TIMEOUT_S * 1000;
 
+// ─── OpenRouter discovery (Stage A; not yet used by the cascade) ────────────
+
+/** Minimal catalog shape verified against the public API/docs on 2026-12-14:
+ * https://openrouter.ai/docs/api/api-reference/models/list-all-models-and-their-properties
+ * GET /api/v1/models returns { data: [{ id, pricing: { prompt, completion, ... } }] }.
+ * IMPORTANT: the documented/live catalog does NOT provide family/author or a
+ * training-policy guarantee. These optional fields are an explicit metadata
+ * extension, not a claim that OpenRouter currently returns them. Missing policy
+ * is UNKNOWN, never permission. Until policy evidence is available, the public
+ * catalog alone degrades with a privacy exclusion; do not relax this to enable it.
+ */
+export interface OpenRouterCandidate {
+  id: string;
+  family?: unknown;
+  author?: unknown;
+  pricing?: Record<string, unknown>;
+  data_policy?: { trains_on_input?: unknown };
+}
+
+export function openRouterFamily(candidate: OpenRouterCandidate): string | null {
+  for (const value of [candidate.family, candidate.author]) {
+    if (typeof value === "string" && value.trim()) return value.trim().toLowerCase();
+  }
+  const prefix = candidate.id.match(/^([a-z0-9][a-z0-9._-]*)\/[^\s/]+$/i)?.[1]?.toLowerCase();
+  // Router aliases do not identify the underlying lab that will answer.
+  return prefix && prefix !== "openrouter" ? prefix : null;
+}
+
+/** Shared by ALL future tiers, including paid escalation. No policy override.
+ * This is a normalized policy-evidence field, NOT a documented /models field.
+ * Only an explicit boolean false establishes no training; absent/null/string
+ * values remain unknown and fail closed.
+ */
+export function openRouterDataPolicyAllows(candidate: OpenRouterCandidate): boolean {
+  return candidate.data_policy?.trains_on_input === false;
+}
+
+function zeroPrice(value: unknown): boolean {
+  return (typeof value === "number" || (typeof value === "string" && value.trim() !== "")) &&
+    Number.isFinite(Number(value)) && Number(value) === 0;
+}
+
+export function isFreeOpenRouterModel(candidate: OpenRouterCandidate): boolean {
+  if (candidate.id.endsWith(":free")) return true;
+  const pricing = candidate.pricing;
+  // A zero token rate with a per-request fee is not a free judging call.
+  return !!pricing && zeroPrice(pricing.prompt) && zeroPrice(pricing.completion) &&
+    Object.values(pricing).every(zeroPrice);
+}
+
+export interface OpenRouterDiscovery {
+  reachable: boolean;
+  byFamily: Record<string, OpenRouterCandidate[]>;
+  excluded: { model: string; reason: "unknown_family" | "privacy_exclusion" }[];
+  down_lane: CrossFamilyDownLane | null;
+}
+
+/** Pure selection boundary: no network, credentials, cache, or process state. */
+export function groupFreeOpenRouterModels(candidates: readonly OpenRouterCandidate[]): OpenRouterDiscovery {
+  const groups = new Map<string, OpenRouterCandidate[]>();
+  const excluded: OpenRouterDiscovery["excluded"] = [];
+  for (const candidate of candidates) {
+    if (!isFreeOpenRouterModel(candidate)) continue;
+    const family = openRouterFamily(candidate);
+    if (!family) {
+      excluded.push({ model: candidate.id, reason: "unknown_family" });
+    } else if (!openRouterDataPolicyAllows(candidate)) {
+      excluded.push({ model: candidate.id, reason: "privacy_exclusion" });
+    } else {
+      const members = groups.get(family) ?? [];
+      if (!members.some((member) => member.id === candidate.id)) members.push({ ...candidate, family });
+      groups.set(family, members);
+    }
+  }
+  const reachable = groups.size >= 2;
+  const privacy = excluded.filter((item) => item.reason === "privacy_exclusion").length;
+  return {
+    reachable, byFamily: Object.fromEntries(groups), excluded,
+    down_lane: reachable ? null : {
+      family: "openrouter", model: "",
+      reason: `${privacy ? `privacy exclusion: ${privacy} candidate(s) have unsafe or unknown training policy; ` : ""}` +
+        `only ${groups.size} eligible distinct families (need 2). Use the agy/codex fallback.`,
+    },
+  };
+}
+
+/** The workspace file is optional and read lazily, only if higher-priority keys
+ * are absent. It never becomes a portability requirement or loads unrelated vars.
+ */
+export function resolveOpenRouterKey(
+  env: Record<string, string | undefined> = process.env,
+  fileEnv: Record<string, string> = ENV_FILE,
+): string | undefined {
+  const key = env.OPENROUTER_API_KEY?.trim() || fileEnv["OPENROUTER_API_KEY"]?.trim();
+  if (key) return key;
+  const configured = env.CYBORG_WORKSPACE_ENV ?? "~/anand-career-os/.env";
+  const path = configured.startsWith("~/") ? join(homedir(), configured.slice(2)) : configured;
+  return loadEnv(path)["OPENROUTER_API_KEY"]?.trim() || undefined;
+}
+
+type OpenRouterFetch = (url: string, init: RequestInit) => Promise<Response>;
+const openRouterFetch: OpenRouterFetch = (url, init) => fetch(url, init);
+
+/** Covers BOTH fetch and body consumption. Race bounds even an uncooperative
+ * mock/transport; abort releases the real socket on timeout. Never echo HTTP
+ * error bodies (they can contain prompts or credentials).
+ */
+async function openRouterJson(url: string, init: RequestInit, fetcher: OpenRouterFetch): Promise<unknown> {
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      (async () => {
+        const response = await fetcher(url, { ...init, signal: controller.signal });
+        if (!response.ok) throw new Error(`OpenRouter HTTP ${response.status}; check credentials, quota and model availability.`);
+        return await response.json();
+      })(),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          reject(new DOMException(`timeout after ${CALL_TIMEOUT_S}s`, "TimeoutError"));
+          controller.abort();
+        }, CALL_TIMEOUT_MS);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export interface OpenRouterDiscoveryOptions {
+  fetch?: OpenRouterFetch;
+  now?: () => number;
+  env?: Record<string, string | undefined>;
+}
+
+/** Factory supplies isolated IO/cache for tests, like detector.ts. The exported
+ * default below owns ONE cache per process. Coalesces concurrent calls, caches
+ * failures too, and refreshes after TTL from completion (zero disables reuse).
+ */
+export function createOpenRouterDiscovery(options: OpenRouterDiscoveryOptions = {}): () => Promise<OpenRouterDiscovery> {
+  const now = options.now ?? Date.now;
+  const env = options.env ?? process.env;
+  let cached: OpenRouterDiscovery | undefined;
+  let expiresAt = 0;
+  let pending: Promise<OpenRouterDiscovery> | undefined;
+  return () => {
+    if (pending) return pending;
+    if (cached && now() < expiresAt) return Promise.resolve(structuredClone(cached));
+    const rawTtl = env.JURY_OPENROUTER_DISCOVERY_TTL_S;
+    const ttl = rawTtl?.trim() ? Number(rawTtl) : 300;
+    const ttlMs = (Number.isFinite(ttl) && ttl >= 0 ? ttl : 300) * 1000;
+    pending = (async () => {
+      let report: OpenRouterDiscovery;
+      try {
+        const body = await openRouterJson("https://openrouter.ai/api/v1/models", {}, options.fetch ?? openRouterFetch);
+        if (!body || typeof body !== "object" || !("data" in body) || !Array.isArray(body.data)) {
+          throw new Error("OpenRouter catalog must contain a data array; verify the models API schema.");
+        }
+        const models: OpenRouterCandidate[] = [];
+        for (const row of body.data) {
+          if (!row || typeof row !== "object" || typeof row.id !== "string" || !row.id.trim()) {
+            throw new Error("OpenRouter catalog has an invalid model id; verify the models API schema.");
+          }
+          models.push(row as OpenRouterCandidate);
+        }
+        report = groupFreeOpenRouterModels(models);
+      } catch (error) {
+        report = { reachable: false, byFamily: {}, excluded: [], down_lane: {
+          family: "openrouter", model: "",
+          reason: error instanceof Error && (error.name === "TimeoutError" || error.message.startsWith("OpenRouter "))
+            ? error.message : "OpenRouter discovery failed; check connectivity and the models API response.",
+        } };
+      }
+      cached = structuredClone(report);
+      expiresAt = now() + ttlMs;
+      return report;
+    })().finally(() => { pending = undefined; });
+    return pending;
+  };
+}
+
+export const discoverFreeOpenRouterModels = createOpenRouterDiscovery();
+
+/** No cascade wiring in Stage A. Passing a discovered candidate preserves its
+ * explicit family; the string form derives the author from the slug. Regardless
+ * of caller/tier, routing always denies data collection. This is the documented
+ * request-time enforcement, not an invented catalog policy field:
+ * https://openrouter.ai/docs/guides/routing/provider-selection#requiring-providers-to-comply-with-data-policies
+ */
+export async function runOpenRouter(
+  model: string | OpenRouterCandidate,
+  prompt: string,
+  options: { fetch?: OpenRouterFetch; key?: string } = {},
+): Promise<JurorResult> {
+  const candidate = typeof model === "string" ? { id: model } : model;
+  const family = openRouterFamily(candidate);
+  const start = Date.now();
+  if (!family) return newJurorError(candidate.id, "", ["OPENROUTER_UNKNOWN_FAMILY"], "Cannot determine model family; select a model with a known author.");
+  if (typeof model !== "string" && !openRouterDataPolicyAllows(candidate)) {
+    return newJurorError(candidate.id, family, ["OPENROUTER_PRIVACY_EXCLUSION"], "Unsafe or unknown training policy; select a policy-eligible model.");
+  }
+  const key = options.key ?? resolveOpenRouterKey();
+  if (!key) return newJurorError(candidate.id, family, ["OPENROUTER_NOT_CONFIGURED"], "Set OPENROUTER_API_KEY to enable this lane.");
+  try {
+    const body = await openRouterJson("https://openrouter.ai/api/v1/chat/completions", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ model: candidate.id, messages: [{ role: "user", content: prompt }],
+        stream: false, provider: { data_collection: "deny" } }),
+    }, options.fetch ?? openRouterFetch);
+    const response = body as { choices?: { message?: { content?: unknown } }[];
+      usage?: { prompt_tokens?: unknown; completion_tokens?: unknown }; error?: unknown } | null;
+    const raw = response?.choices?.[0]?.message?.content;
+    if (response?.error || typeof raw !== "string") throw new Error("OpenRouter response missing completion; check model availability and response schema.");
+    const tokenCount = (value: unknown, text: string): number =>
+      typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.floor(value) : estimateTokens(text);
+    return parseVerdict(raw.trim(), candidate.id, family,
+      tokenCount(response?.usage?.prompt_tokens, prompt), tokenCount(response?.usage?.completion_tokens, raw), Date.now() - start);
+  } catch (error) {
+    const timedOut = error instanceof Error && error.name === "TimeoutError";
+    return newJurorError(candidate.id, family, [timedOut ? "OPENROUTER_TIMEOUT" : "OPENROUTER_UNREACHABLE"],
+      error instanceof Error && (timedOut || error.message.startsWith("OpenRouter "))
+        ? error.message : "OpenRouter request failed; check connectivity and credentials.",
+      Date.now() - start, "", 0, 0, timedOut ? "timeout" : "error");
+  }
+}
+
 const AGY_BIN =
   ENV_FILE["JUDGE_PANEL_AGY_BIN"] ??
   process.env.JUDGE_PANEL_AGY_BIN ??
