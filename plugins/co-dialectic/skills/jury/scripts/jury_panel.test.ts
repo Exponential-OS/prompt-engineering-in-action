@@ -19,7 +19,6 @@ import {
   EXIT_OK,
   EXIT_NOT_REVIEWED,
   openRouterFamily,
-  openRouterDataPolicyAllows,
   isFreeOpenRouterModel,
   groupFreeOpenRouterModels,
   createOpenRouterDiscovery,
@@ -182,12 +181,16 @@ describe("computeCrossFamily", () => {
   });
 });
 
-// Stage A fixtures use explicit policy evidence. The real public catalog does
-// not currently supply it: that separate fixture must fail closed below.
 function freeModel(id: string, extra: Partial<OpenRouterCandidate> = {}): OpenRouterCandidate {
-  return { id, pricing: { prompt: "0", completion: "0" },
-    data_policy: { trains_on_input: false }, ...extra };
+  return { id, pricing: { prompt: "0", completion: "0" }, ...extra };
 }
+
+function zdrEndpoint(model_id: string, tag = "host/us", safety_retention: unknown = false) {
+  return { model_id, tag, safety_retention };
+}
+
+const modelsUrl = "https://openrouter.ai/api/v1/models?zdr=true";
+const endpointsUrl = "https://openrouter.ai/api/v1/endpoints/zdr";
 
 describe("OpenRouter discovery and policy boundary", () => {
   test("explicit family, then author, outrank the slug prefix; family names normalize", () => {
@@ -200,7 +203,7 @@ describe("OpenRouter discovery and policy boundary", () => {
 
   test("unknown family and router aliases cannot become a second juror family", () => {
     for (const id of ["orphan:free", "/orphan:free", "lab/", "openrouter/free"]) {
-      const result = groupFreeOpenRouterModels([freeModel("lab/one"), freeModel(id)]);
+      const result = groupFreeOpenRouterModels([freeModel("lab/one"), freeModel(id)], [zdrEndpoint("lab/one")]);
       expect(result.reachable).toBe(false);
       expect(result.excluded).toContainEqual({ model: id, reason: "unknown_family" });
       expect(result.down_lane?.reason).toContain("need 2");
@@ -210,12 +213,13 @@ describe("OpenRouter discovery and policy boundary", () => {
   test("same-family variants never satisfy two-family discovery; grouping is pure", () => {
     const input = [freeModel("lab/one"), freeModel("lab/two")];
     const before = structuredClone(input);
-    const result = groupFreeOpenRouterModels(input);
+    const result = groupFreeOpenRouterModels(input, input.map(({ id }) => zdrEndpoint(id)));
     expect(Object.keys(result.byFamily)).toEqual(["lab"]);
     expect(result.byFamily.lab).toHaveLength(2);
     expect(result.reachable).toBe(false);
     expect(input).toEqual(before);
-    const healthy = groupFreeOpenRouterModels([...input, freeModel("other/three")]);
+    const threeModels = [...input, freeModel("other/three")];
+    const healthy = groupFreeOpenRouterModels(threeModels, threeModels.map(({ id }) => zdrEndpoint(id)));
     expect(healthy.reachable).toBe(true);
     expect(healthy.down_lane).toBeNull();
   });
@@ -230,39 +234,39 @@ describe("OpenRouter discovery and policy boundary", () => {
     }
   });
 
-  test("training policy is a shared free/paid predicate; unknown is excluded too", () => {
-    for (const pricing of [{ prompt: "0", completion: "0" }, { prompt: "1", completion: "2" }]) {
-      expect(openRouterDataPolicyAllows(freeModel("lab/model", { pricing }))).toBe(true);
-      for (const data_policy of [undefined, {}, { trains_on_input: true },
-        { trains_on_input: "false" }, { trains_on_input: null }]) {
-        expect(openRouterDataPolicyAllows(freeModel("lab/model", { pricing, data_policy }))).toBe(false);
-      }
-    }
-    const result = groupFreeOpenRouterModels([
-      freeModel("lab/one"), freeModel("other/two", { data_policy: { trains_on_input: true } }),
+  test("Safety Retention, unknown policy, and unmatched model variants fail closed", () => {
+    const models = ["lab/one", "other/two", "other/three", "other/four", "other/five:free"].map((id) => freeModel(id));
+    const result = groupFreeOpenRouterModels(models, [
+      zdrEndpoint("lab/one"),
+      zdrEndpoint("other/two", "host/us", true),
+      zdrEndpoint("other/three", "host/us", "false"),
+      { model_id: "other/four", tag: "host/us" },
+      zdrEndpoint("other/five"),
     ]);
     expect(result.reachable).toBe(false);
-    expect(result.byFamily.other).toBeUndefined();
+    expect(Object.keys(result.byFamily)).toEqual(["lab"]);
+    expect(result.excluded).toEqual(models.slice(1).map(({ id }) => ({ model: id, reason: "privacy_exclusion" })));
     expect(result.down_lane?.reason).toContain("privacy exclusion");
   });
 
-  test("live catalog projection has no policy evidence and must degrade, not invent it", () => {
-    // Projection of the actual GET https://openrouter.ai/api/v1/models response,
-    // read 2026-12-14 via web (shell DNS unavailable). Only id/pricing retained;
-    // family/author/data_policy were absent, NOT removed from these entries.
-    const liveResponse = { data: [
-      { id: "meta/muse-ember-1.1:free", pricing: { prompt: "0", completion: "0" } },
-      { id: "nvidia/nemotron-3-ultra-550b-a55b:free", pricing: { prompt: "0", completion: "0" } },
-      { id: "qwen/qwen4-35b-a3b", pricing: { prompt: "0.000000024", completion: "0.000000144", input_cache_read: "0.0000000012" } },
-    ] };
-    const result = groupFreeOpenRouterModels(liveResponse.data);
-    expect(result.reachable).toBe(false);
-    expect(result.byFamily).toEqual({});
-    expect(result.excluded).toEqual([
-      { model: "meta/muse-ember-1.1:free", reason: "privacy_exclusion" },
-      { model: "nvidia/nemotron-3-ultra-550b-a55b:free", reason: "privacy_exclusion" },
-    ]);
-    expect(result.down_lane?.reason).toContain("privacy exclusion");
+  test("live model rows without policy fields are eligible when strict ZDR endpoints corroborate them", async () => {
+    const discover = createOpenRouterDiscovery({ fetch: async (url) => {
+      if (url === modelsUrl) return Response.json({ data: [
+        freeModel("scaledown/toolcall:free"), freeModel("z-ai/glm-5.3:free"), freeModel("nvidia/nemotron-3.5-lightning:free"),
+        { id: "qwen/paid", pricing: { prompt: "0.1", completion: "0.2" } },
+      ], links: { next: null }, total_count: 4 });
+      expect(url).toBe(endpointsUrl);
+      return Response.json({ data: [
+        zdrEndpoint("scaledown/toolcall:free", "scaledown/us"),
+        zdrEndpoint("z-ai/glm-5.3:free", "decart/fp4"),
+        zdrEndpoint("qwen/paid"),
+      ] });
+    } });
+    const result = await discover();
+    expect(result.reachable).toBe(true);
+    expect(result.byFamily.scaledown?.[0]?.id).toBe("scaledown/toolcall:free");
+    expect(result.byFamily["z-ai"]?.[0]?.id).toBe("z-ai/glm-5.3:free");
+    expect(result.excluded).toEqual([{ model: "nvidia/nemotron-3.5-lightning:free", reason: "privacy_exclusion" }]);
   });
 });
 
@@ -273,9 +277,12 @@ describe("OpenRouter per-process discovery cache", () => {
     const discover = createOpenRouterDiscovery({ now: () => now,
       env: { JURY_OPENROUTER_DISCOVERY_TTL_S: "2" },
       fetch: async (url) => {
-        expect(url).toBe("https://openrouter.ai/api/v1/models");
-        calls++;
-        return Response.json({ data: [freeModel("one/model"), freeModel("two/model")] });
+        if (url === modelsUrl) {
+          calls++;
+          return Response.json({ data: [freeModel("one/model"), freeModel("two/model")] });
+        }
+        expect(url).toBe(endpointsUrl);
+        return Response.json({ data: [zdrEndpoint("one/model"), zdrEndpoint("two/model")] });
       },
     });
     const [a, b] = await Promise.all([discover(), discover()]);
@@ -297,7 +304,7 @@ describe("OpenRouter per-process discovery cache", () => {
     let calls = 0;
     const discover = createOpenRouterDiscovery({ now: () => now,
       env: { JURY_OPENROUTER_DISCOVERY_TTL_S: ttl },
-      fetch: async () => { calls++; return new Response("unavailable", { status: 503 }); },
+      fetch: async (url) => { if (url === modelsUrl) calls++; return new Response("unavailable", { status: 503 }); },
     });
     expect((await discover()).down_lane?.reason).toContain("503");
     now = 299999;
@@ -311,7 +318,7 @@ describe("OpenRouter per-process discovery cache", () => {
   test("zero TTL disables reuse, malformed responses report failure", async () => {
     let calls = 0;
     const discover = createOpenRouterDiscovery({ env: { JURY_OPENROUTER_DISCOVERY_TTL_S: "0" },
-      fetch: async () => { calls++; return Response.json({ models: [] }); },
+      fetch: async (url) => { if (url === modelsUrl) calls++; return Response.json({ models: [] }); },
     });
     expect((await discover()).down_lane?.reason).toContain("data array");
     await discover();
@@ -337,12 +344,19 @@ describe("OpenRouter credentials and juror contract", () => {
     const result = await runOpenRouter(freeModel("host/model", { author: "lab" }), "review", {
       key: "fixture-key",
       fetch: async (url, init) => {
+        if (url === endpointsUrl) return Response.json({ data: [
+          zdrEndpoint("host/model", "host"),
+          zdrEndpoint("host/model", "host/us"),
+          zdrEndpoint("host/model", "host/us/priority", true),
+          zdrEndpoint("host/model", "host/eu"),
+          zdrEndpoint("host/model", "different/us", true),
+        ] });
         expect(url).toBe("https://openrouter.ai/api/v1/chat/completions");
         expect(init.method).toBe("POST");
         expect(new Headers(init.headers).get("Authorization")).toBe("Bearer fixture-key");
         expect(JSON.parse(String(init.body))).toEqual({ model: "host/model",
           messages: [{ role: "user", content: "review" }], stream: false,
-          provider: { data_collection: "deny" } });
+          provider: { zdr: true, only: ["host/eu"], allow_fallbacks: false } });
         return Response.json({ choices: [{ message: { content: '{"verdict":"pass","confidence":91,"flags":[]}' } }],
           usage: { prompt_tokens: 12, completion_tokens: 9 } });
       },
@@ -353,18 +367,38 @@ describe("OpenRouter credentials and juror contract", () => {
     expect(result.raw_response).toContain('"verdict":"pass"');
   });
 
-  test("unsafe candidate is rejected before transmitting a prompt", async () => {
-    let calls = 0;
-    const result = await runOpenRouter(freeModel("lab/model", { data_policy: { trains_on_input: true } }), "private", {
-      key: "fixture-key", fetch: async () => { calls++; return Response.json({}); },
+  test.each([false, true])("rejects missing strict ZDR evidence before transmitting a prompt (string: %s)", async (asString) => {
+    let posts = 0;
+    const id = "lab/paid-model";
+    const result = await runOpenRouter(asString ? id : { id }, "private", {
+      key: "fixture-key", fetch: async (url, init) => {
+        if (init.method === "POST") posts++;
+        expect(url).toBe(endpointsUrl);
+        expect(init.body).toBeUndefined();
+        return Response.json({ data: [zdrEndpoint(id, "host/us", true), zdrEndpoint(id, "host/us")] });
+      },
     });
-    expect(calls).toBe(0);
+    expect(posts).toBe(0);
     expect(result.flags).toContain("OPENROUTER_PRIVACY_EXCLUSION");
+  });
+
+  test("malformed endpoint catalog blocks the prompt", async () => {
+    let posts = 0;
+    const result = await runOpenRouter("lab/model", "private", {
+      key: "fixture-key", fetch: async (_url, init) => {
+        if (init.method === "POST") posts++;
+        return Response.json({ data: [zdrEndpoint("lab/model"), { model_id: "lab/model", safety_retention: true }] });
+      },
+    });
+    expect(posts).toBe(0);
+    expect(result.error).toContain("invalid endpoint");
   });
 
   test.each([401, 429, 503])("HTTP %i is an unreachable juror without leaking the error body", async (status) => {
     const result = await runOpenRouter("lab/model:free", "private", { key: "fixture-key",
-      fetch: async () => new Response("secret echoed body", { status }),
+      fetch: async (url) => url === endpointsUrl
+        ? Response.json({ data: [zdrEndpoint("lab/model:free")] })
+        : new Response("secret echoed body", { status }),
     });
     expect(result.verdict).toBe("error");
     expect(result.error).toContain(String(status));
@@ -387,7 +421,9 @@ describe("OpenRouter credentials and juror contract", () => {
       async () => Response.json({ error: { message: "private provider detail" } }),
       async () => Response.json({ choices: [] }),
     ]) {
-      const result = await runOpenRouter("lab/model", "review", { key: "fixture-key", fetch });
+      const result = await runOpenRouter("lab/model", "review", { key: "fixture-key",
+        fetch: (url) => url === endpointsUrl ? Promise.resolve(Response.json({ data: [zdrEndpoint("lab/model")] })) : fetch(),
+      });
       expect(result.verdict).toBe("error");
       expect(result.confidence).toBe(0);
       expect(result.error).not.toBeNull();
@@ -395,17 +431,27 @@ describe("OpenRouter credentials and juror contract", () => {
     }
   });
 
-  test.each(["fetch", "body"])("mocked slow %s times out using the existing lane timeout and aborts", async (phase) => {
+  test.each([
+    ["catalog", "fetch"], ["catalog", "body"], ["completion", "fetch"], ["completion", "body"],
+  ])("slow %s %s aborts within the shared lane timeout", async (stage, phase) => {
     const realSetTimeout = globalThis.setTimeout;
     const delays: number[] = [];
+    let now = 0;
+    const clock = spyOn(Date, "now").mockImplementation(() => now);
     const timer = spyOn(globalThis, "setTimeout").mockImplementation(((callback: () => void, delay: number) => {
       delays.push(delay);
       return realSetTimeout(callback, 5);
     }) as typeof setTimeout);
     let signal: AbortSignal | null | undefined;
+    let completionCalls = 0;
     try {
       const result = await runOpenRouter("lab/model:free", "review", { key: "fixture-key",
-        fetch: async (_url, init) => {
+        fetch: async (url, init) => {
+          if (url === endpointsUrl && stage === "completion") {
+            now += 25;
+            return Response.json({ data: [zdrEndpoint("lab/model:free")] });
+          }
+          if (url !== endpointsUrl) completionCalls++;
           signal = init.signal;
           if (phase === "fetch") return new Promise<Response>(() => {});
           return new Response(new ReadableStream({ start() {} }));
@@ -415,10 +461,14 @@ describe("OpenRouter credentials and juror contract", () => {
       expect(result.flags).toContain("OPENROUTER_TIMEOUT");
       expect(result.confidence).toBe(0);
       expect(signal?.aborted).toBe(true);
-      expect(delays).toHaveLength(1);
-      expect(delays[0]).toBe(Number(result.error?.match(/after (\d+)s/)?.[1]) * 1000);
-      expect(delays[0]).toBeGreaterThan(0);
-    } finally { timer.mockRestore(); }
+      const budget = Number(result.error?.match(/after (\d+)s/)?.[1]) * 1000;
+      expect(budget).toBeGreaterThan(25);
+      expect(delays).toEqual(stage === "completion" ? [budget, budget - 25] : [budget]);
+      expect(completionCalls).toBe(stage === "completion" ? 1 : 0);
+    } finally {
+      timer.mockRestore();
+      clock.mockRestore();
+    }
   });
 });
 

@@ -227,21 +227,35 @@ const CALL_TIMEOUT_MS = CALL_TIMEOUT_S * 1000;
 
 // ─── OpenRouter discovery (Stage A; not yet used by the cascade) ────────────
 
-/** Minimal catalog shape verified against the public API/docs on 2026-12-14:
- * https://openrouter.ai/docs/api/api-reference/models/list-all-models-and-their-properties
- * GET /api/v1/models returns { data: [{ id, pricing: { prompt, completion, ... } }] }.
- * IMPORTANT: the documented/live catalog does NOT provide family/author or a
- * training-policy guarantee. These optional fields are an explicit metadata
- * extension, not a claim that OpenRouter currently returns them. Missing policy
- * is UNKNOWN, never permission. Until policy evidence is available, the public
- * catalog alone degrades with a privacy exclusion; do not relax this to enable it.
- */
+/** Model metadata from /models?zdr=true. The filter alone is not endpoint policy evidence. */
 export interface OpenRouterCandidate {
   id: string;
   family?: unknown;
   author?: unknown;
   pricing?: Record<string, unknown>;
-  data_policy?: { trains_on_input?: unknown };
+}
+
+interface OpenRouterZdrEndpoint {
+  model_id: string;
+  tag: string;
+  safety_retention?: unknown;
+}
+
+/** A routing slug can also match descendants, so reject a slug if any matching
+ * row for this model has Safety Retention or unknown policy. Use exact model
+ * IDs because paid and free variants can have different endpoints.
+ */
+function strictZdrProviderTags(modelId: string, endpoints: readonly OpenRouterZdrEndpoint[]): string[] {
+  const forModel = endpoints.filter((endpoint) => endpoint.model_id === modelId);
+  const blocked = forModel.filter((endpoint) => endpoint.safety_retention !== false);
+  const allowed = new Set<string>();
+  for (const { tag, safety_retention } of forModel) {
+    if (safety_retention === false &&
+      !blocked.some((endpoint) => endpoint.tag === tag || endpoint.tag.startsWith(`${tag}/`))) {
+      allowed.add(tag);
+    }
+  }
+  return [...allowed];
 }
 
 export function openRouterFamily(candidate: OpenRouterCandidate): string | null {
@@ -251,15 +265,6 @@ export function openRouterFamily(candidate: OpenRouterCandidate): string | null 
   const prefix = candidate.id.match(/^([a-z0-9][a-z0-9._-]*)\/[^\s/]+$/i)?.[1]?.toLowerCase();
   // Router aliases do not identify the underlying lab that will answer.
   return prefix && prefix !== "openrouter" ? prefix : null;
-}
-
-/** Shared by ALL future tiers, including paid escalation. No policy override.
- * This is a normalized policy-evidence field, NOT a documented /models field.
- * Only an explicit boolean false establishes no training; absent/null/string
- * values remain unknown and fail closed.
- */
-export function openRouterDataPolicyAllows(candidate: OpenRouterCandidate): boolean {
-  return candidate.data_policy?.trains_on_input === false;
 }
 
 function zeroPrice(value: unknown): boolean {
@@ -283,7 +288,10 @@ export interface OpenRouterDiscovery {
 }
 
 /** Pure selection boundary: no network, credentials, cache, or process state. */
-export function groupFreeOpenRouterModels(candidates: readonly OpenRouterCandidate[]): OpenRouterDiscovery {
+export function groupFreeOpenRouterModels(
+  candidates: readonly OpenRouterCandidate[],
+  endpoints: readonly OpenRouterZdrEndpoint[],
+): OpenRouterDiscovery {
   const groups = new Map<string, OpenRouterCandidate[]>();
   const excluded: OpenRouterDiscovery["excluded"] = [];
   for (const candidate of candidates) {
@@ -291,7 +299,7 @@ export function groupFreeOpenRouterModels(candidates: readonly OpenRouterCandida
     const family = openRouterFamily(candidate);
     if (!family) {
       excluded.push({ model: candidate.id, reason: "unknown_family" });
-    } else if (!openRouterDataPolicyAllows(candidate)) {
+    } else if (strictZdrProviderTags(candidate.id, endpoints).length === 0) {
       excluded.push({ model: candidate.id, reason: "privacy_exclusion" });
     } else {
       const members = groups.get(family) ?? [];
@@ -305,7 +313,7 @@ export function groupFreeOpenRouterModels(candidates: readonly OpenRouterCandida
     reachable, byFamily: Object.fromEntries(groups), excluded,
     down_lane: reachable ? null : {
       family: "openrouter", model: "",
-      reason: `${privacy ? `privacy exclusion: ${privacy} candidate(s) have unsafe or unknown training policy; ` : ""}` +
+      reason: `${privacy ? `privacy exclusion: ${privacy} candidate(s) have no confirmed ZDR endpoint without Safety Retention; ` : ""}` +
         `only ${groups.size} eligible distinct families (need 2). Use the agy/codex fallback.`,
     },
   };
@@ -332,7 +340,13 @@ const openRouterFetch: OpenRouterFetch = (url, init) => fetch(url, init);
  * mock/transport; abort releases the real socket on timeout. Never echo HTTP
  * error bodies (they can contain prompts or credentials).
  */
-async function openRouterJson(url: string, init: RequestInit, fetcher: OpenRouterFetch): Promise<unknown> {
+async function openRouterJson(
+  url: string,
+  init: RequestInit,
+  fetcher: OpenRouterFetch,
+  timeoutMs = CALL_TIMEOUT_MS,
+): Promise<unknown> {
+  if (timeoutMs <= 0) throw new DOMException(`timeout after ${CALL_TIMEOUT_S}s`, "TimeoutError");
   const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
@@ -346,12 +360,35 @@ async function openRouterJson(url: string, init: RequestInit, fetcher: OpenRoute
         timer = setTimeout(() => {
           reject(new DOMException(`timeout after ${CALL_TIMEOUT_S}s`, "TimeoutError"));
           controller.abort();
-        }, CALL_TIMEOUT_MS);
+        }, timeoutMs);
       }),
     ]);
   } finally {
     clearTimeout(timer);
   }
+}
+
+/** The public ZDR endpoint catalog includes the Safety Retention tier and
+ * carries the policy status and routing tag that model rows lack.
+ * https://openrouter.ai/docs/api/api-reference/endpoints/preview-the-impact-of-zdr-on-the-available-endpoints
+ */
+async function fetchOpenRouterZdrEndpoints(
+  fetcher: OpenRouterFetch,
+  timeoutMs: number,
+): Promise<OpenRouterZdrEndpoint[]> {
+  const body = await openRouterJson("https://openrouter.ai/api/v1/endpoints/zdr", {
+    headers: { "Cache-Control": "no-cache" },
+  }, fetcher, timeoutMs);
+  if (!body || typeof body !== "object" || !("data" in body) || !Array.isArray(body.data)) {
+    throw new Error("OpenRouter ZDR endpoint catalog must contain a data array; verify the endpoints API schema.");
+  }
+  return body.data.map((row) => {
+    if (!row || typeof row.model_id !== "string" || !row.model_id.trim() ||
+      typeof row.tag !== "string" || !/^[a-z0-9][a-z0-9._-]*(\/[a-z0-9][a-z0-9._-]*)*$/.test(row.tag)) {
+      throw new Error("OpenRouter ZDR catalog has an invalid endpoint model ID or tag; verify the endpoints API schema.");
+    }
+    return { model_id: row.model_id, tag: row.tag, safety_retention: row.safety_retention };
+  });
 }
 
 export interface OpenRouterDiscoveryOptions {
@@ -379,7 +416,9 @@ export function createOpenRouterDiscovery(options: OpenRouterDiscoveryOptions = 
     pending = (async () => {
       let report: OpenRouterDiscovery;
       try {
-        const body = await openRouterJson("https://openrouter.ai/api/v1/models", {}, options.fetch ?? openRouterFetch);
+        const fetcher = options.fetch ?? openRouterFetch;
+        const deadline = Date.now() + CALL_TIMEOUT_MS;
+        const body = await openRouterJson("https://openrouter.ai/api/v1/models?zdr=true", {}, fetcher);
         if (!body || typeof body !== "object" || !("data" in body) || !Array.isArray(body.data)) {
           throw new Error("OpenRouter catalog must contain a data array; verify the models API schema.");
         }
@@ -390,7 +429,8 @@ export function createOpenRouterDiscovery(options: OpenRouterDiscoveryOptions = 
           }
           models.push(row as OpenRouterCandidate);
         }
-        report = groupFreeOpenRouterModels(models);
+        const endpoints = await fetchOpenRouterZdrEndpoints(fetcher, deadline - Date.now());
+        report = groupFreeOpenRouterModels(models, endpoints);
       } catch (error) {
         report = { reachable: false, byFamily: {}, excluded: [], down_lane: {
           family: "openrouter", model: "",
@@ -408,11 +448,12 @@ export function createOpenRouterDiscovery(options: OpenRouterDiscoveryOptions = 
 
 export const discoverFreeOpenRouterModels = createOpenRouterDiscovery();
 
-/** No cascade wiring in Stage A. Passing a discovered candidate preserves its
- * explicit family; the string form derives the author from the slug. Regardless
- * of caller/tier, routing always denies data collection. This is the documented
- * request-time enforcement, not an invented catalog policy field:
- * https://openrouter.ai/docs/guides/routing/provider-selection#requiring-providers-to-comply-with-data-policies
+/** Recheck endpoint policy immediately before inference. Per-request ZDR
+ * honors the account's Safety Retention setting, so restrict routing to the
+ * confirmed endpoint tags as well.
+ * https://openrouter.ai/docs/guides/features/zdr#allowing-or-excluding-safety-retention
+ * CSAM reporting and preservation under 18 U.S.C. § 2258A are legal obligations
+ * common to covered providers and separate from endpoint eligibility.
  */
 export async function runOpenRouter(
   model: string | OpenRouterCandidate,
@@ -422,19 +463,24 @@ export async function runOpenRouter(
   const candidate = typeof model === "string" ? { id: model } : model;
   const family = openRouterFamily(candidate);
   const start = Date.now();
+  const deadline = start + CALL_TIMEOUT_MS;
   if (!family) return newJurorError(candidate.id, "", ["OPENROUTER_UNKNOWN_FAMILY"], "Cannot determine model family; select a model with a known author.");
-  if (typeof model !== "string" && !openRouterDataPolicyAllows(candidate)) {
-    return newJurorError(candidate.id, family, ["OPENROUTER_PRIVACY_EXCLUSION"], "Unsafe or unknown training policy; select a policy-eligible model.");
-  }
   const key = options.key ?? resolveOpenRouterKey();
   if (!key) return newJurorError(candidate.id, family, ["OPENROUTER_NOT_CONFIGURED"], "Set OPENROUTER_API_KEY to enable this lane.");
   try {
+    const fetcher = options.fetch ?? openRouterFetch;
+    const endpoints = await fetchOpenRouterZdrEndpoints(fetcher, deadline - Date.now());
+    const only = strictZdrProviderTags(candidate.id, endpoints);
+    if (only.length === 0) {
+      return newJurorError(candidate.id, family, ["OPENROUTER_PRIVACY_EXCLUSION"],
+        "No confirmed ZDR endpoint without Safety Retention; select a policy-eligible model.");
+    }
     const body = await openRouterJson("https://openrouter.ai/api/v1/chat/completions", {
       method: "POST",
       headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
       body: JSON.stringify({ model: candidate.id, messages: [{ role: "user", content: prompt }],
-        stream: false, provider: { data_collection: "deny" } }),
-    }, options.fetch ?? openRouterFetch);
+        stream: false, provider: { zdr: true, only, allow_fallbacks: false } }),
+    }, fetcher, deadline - Date.now());
     const response = body as { choices?: { message?: { content?: unknown } }[];
       usage?: { prompt_tokens?: unknown; completion_tokens?: unknown }; error?: unknown } | null;
     const raw = response?.choices?.[0]?.message?.content;
