@@ -1866,6 +1866,22 @@ export interface RunCascadeOptions {
   onShadowPromise?: (promise: Promise<void>) => void;
 }
 
+/** Known accepted gaps (XOS-521 Stage B, after 2 rounds of cross-family jury review plus one
+ * direct fix — not chased further; heuristic routing code, diminishing returns past this point):
+ * - In the rare compound-fallback path where one CLI tiebreaker lane (agy or codex) fails before
+ *   the other succeeds, the failed lane's attempt is not recorded in down_lanes/failedCost. Does
+ *   not affect final_verdict correctness, only the completeness of the quality-log's diagnostic
+ *   trail for that one rare branch.
+ * - Automatic paid-tier escalation has no separate spend cap/opt-in beyond OPENROUTER_API_KEY
+ *   being set. This is spec-authorized behavior (Anand, Gate-A: "it may be better to use a 3rd
+ *   model... we have to pay for higher level"), not a regression — flagged by the jury as a
+ *   defense-in-depth suggestion, not a correctness bug.
+ * - A failed paid OpenRouter call with zero reported tokens is not reflected in cost_usd_estimate;
+ *   shadow-compare calls are also not included in the primary cost receipt.
+ * - Unlisted free tiebreaker candidates (outside TIEBREAKER_FREE_PREFERENCES) are tried in
+ *   family-grouped order rather than raw discovery order.
+ * See XOS-521 for the full jury transcripts this was triaged from.
+ */
 export async function runCascade(
   rubricSlug: string,
   artifact: string,
@@ -1883,7 +1899,9 @@ export async function runCascade(
   },
   options: RunCascadeOptions = {},
 ): Promise<CascadeResult> {
-  const tb = tiebreaker ?? options.env?.JUDGE_PANEL_DEFAULT_TIEBREAKER ?? DEFAULT_TIEBREAKER;
+  // An empty-string override (e.g. an unset-but-defined env var) must fall through to
+  // automatic selection, not be treated as "explicitly override to Codex with no model".
+  const tb = (tiebreaker || options.env?.JUDGE_PANEL_DEFAULT_TIEBREAKER || DEFAULT_TIEBREAKER) || undefined;
   let template: string;
   if (rubricSlug === "custom") {
     if (!rubricText) {

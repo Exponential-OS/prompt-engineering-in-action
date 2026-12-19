@@ -1486,6 +1486,19 @@ describe("XOS-521 jury review regressions", () => {
       .toBe("google");
   });
 
+  test("an empty-string JUDGE_PANEL_DEFAULT_TIEBREAKER is treated as unset, not an explicit override", async () => {
+    let receivedModel: string | undefined = "not-called";
+    const res = await runCascade("hallucination", "review", null, null, null, null, {
+      small,
+      tiebreaker: async (_prompt, tiebreakerModel) => {
+        receivedModel = tiebreakerModel;
+        return juror("nvidia", "m3", "pass");
+      },
+    }, { env: { JUDGE_PANEL_DEFAULT_TIEBREAKER: "" }, shadowCompareRate: 0 });
+    expect(receivedModel).toBeUndefined();
+    expect(res.final_verdict).toBe("pass");
+  });
+
   test.each(["discovery", "juror"])("sampled primary fallback handles a rejected %s without launching shadow", async (failure) => {
     const calls: string[] = [];
     const runner = createSmallPanelRunner({
