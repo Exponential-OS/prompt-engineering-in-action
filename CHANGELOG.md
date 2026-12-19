@@ -581,6 +581,41 @@ Co-dialectic plugin: 83 BLOCK hits to 0. Anand-as-author attribution exempted vi
 
 ---
 
+## [5.4.0] - 2026-12-19 - free OpenRouter models are the jury's default small-fish panel (XOS-521)
+
+- **The jury cascade's small-fish panel defaults to two free, strict-ZDR, family-distinct
+  OpenRouter models instead of `agy`+`codex`.** `agy`/`codex` are demoted to the automatic
+  fallback: key unset, OpenRouter unreachable/timed out, or fewer than 2 eligible families.
+  `runTiebreaker()` gets the same tiering — free OpenRouter first (family-distinct from both
+  panel jurors), then paid OpenRouter, then `agy`/`codex` — so routine judging across the
+  swarm stops spending CLI subscription quota on verdicts a free model can produce just as
+  well, freeing that quota for what `agy`/`codex` are actually for (browser/vision/media,
+  code implementation).
+- Strict ZDR (zero data retention) applies to every OpenRouter selection — free panel, free
+  tiebreaker, paid tiebreaker — cross-checked against the live `/endpoints/zdr` catalog with
+  Safety Retention explicitly excluded, not just the `/models?zdr=true` filter alone.
+- Quality telemetry: one JSONL record per cascade run (`$JURY_QUALITY_LOG`, default
+  `~/.co-dialectic/jury-quality-log.jsonl`) so default-panel judging quality is measurable
+  against the old `agy`/`codex` baseline over time, per Anand's Gate-A condition. A write
+  failure never fails the cascade; it surfaces a filename + error code on stderr and in the
+  JSON output, never a raw absolute path.
+- Shadow-comparison mode (`$JURY_SHADOW_COMPARE_RATE`, default 0.2): a sampled fraction of
+  calls runs both the OpenRouter-default and `agy`/`codex` panels concurrently and logs
+  agreement, without ever changing the returned verdict — the process holds open until the
+  shadow panel's JSONL append is flushed, since a short-lived CLI process has no other way to
+  guarantee that write survives exit.
+- Built via `agy` (Codex was rate-limited), reviewed twice by the real cross-family jury
+  cascade before merge: round 1 found and fixed a path-leak in the quality-log's error
+  reporting and a too-thin tiebreaker curation list; round 2 found and fixed an empty-string
+  `JUDGE_PANEL_DEFAULT_TIEBREAKER` being misrouted as an explicit override. Remaining
+  round-2 findings (compound-fallback `down_lanes` completeness, zero-token failed-call cost
+  accounting, unlisted-tiebreaker ordering) are documented as accepted gaps in a comment
+  above `runCascade()` rather than chased further.
+- 454/454 tests pass. Live catalog check: selects `scaledown/toolcall-fast:free` +
+  `z-ai/glm-5.3:free` as the default panel today.
+
+---
+
 ## [5.3.0] - 2026-12-12 - a stale model override is a stale preference, not a dead lane (XOS-476)
 
 - **A model override naming a model the CLI no longer offers is now named and discarded, and
