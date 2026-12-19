@@ -180,7 +180,51 @@ persona (if any) was active:
 
 `null` when no persona was active (factual rubrics + custom with no flag).
 
-## Auth model — OAuth local CLIs (v3.3.0+)
+## Default routing — OpenRouter free lane + agy/codex fallback
+
+When `OPENROUTER_API_KEY` is available (resolved in order: `process.env` →
+`~/.co-dialectic/.env` → `$CYBORG_WORKSPACE_ENV`, default
+`{workspace_root}/.env`), the cascade defaults to **two free (`:free`)
+OpenRouter models from two distinct underlying provider families** at `$0`
+marginal cost. `agy` and `codex` are no longer the default judges — they are
+now the **automatic fallback panel**.
+
+**Fallback condition:** `runSmallPanel()` automatically falls back to the
+`agy` + `codex` OAuth CLI panel whenever:
+- `OPENROUTER_API_KEY` is unset,
+- OpenRouter discovery is unreachable or times out (`CALL_TIMEOUT_MS`),
+- Strict ZDR filtering (`safety_retention: false` on `/api/v1/endpoints/zdr`)
+  and family derivation leave fewer than 2 distinct families, or
+- Either OpenRouter juror fails or times out at invocation time.
+
+**Tiebreaker routing (3-tier, family-distinct from both small-fish jurors):**
+1. **Free OpenRouter** (latency-first curated preference list; degrades within
+   tier in discovery order if curated entries are stale).
+2. **Paid OpenRouter** (strict ZDR enforced; used when no free model is
+   family-distinct from both small-fish jurors).
+3. **`agy` / `codex` fallback** (when OpenRouter cannot produce a
+   family-distinct strict-ZDR tiebreaker).
+
+Explicit `--tiebreaker` / `JUDGE_PANEL_DEFAULT_TIEBREAKER` overrides still win.
+
+### Quality telemetry & shadow comparison
+
+- **Quality log (`$JURY_QUALITY_LOG`, default `~/.co-dialectic/jury-quality-log.jsonl`):**
+  Every cascade run appends one JSONL record with `timestamp`, `version`,
+  `rubric`, `panel_source` (`"openrouter-default"` | `"agy-codex-fallback"`),
+  `jurors` (`model`, `family`, `verdict`, `confidence`), `final_verdict`,
+  `final_confidence`, `escalated`, `tiebreaker` (with `tier`),
+  `cost_usd_estimate`, and `artifact_sha256`. A failed write does not fail the
+  cascade; it writes `[jury] QUALITY LOG WRITE FAILED: <reason>` to stderr
+  and sets `quality_log_write_error` in the JSON output.
+- **Shadow comparison (`$JURY_SHADOW_COMPARE_RATE`, default `0.2`):**
+  Sampled runs execute `agy`/`codex` concurrently with OpenRouter-default,
+  write the OpenRouter-default verdict to stdout immediately, and wait to
+  exit until the shadow panel resolves and its `shadow_compare` JSONL record
+  (including `primary_verdict`, `shadow_verdict`, and `agreement`) is flushed.
+  The shadow run never influences `final_verdict`.
+
+## Auth model — OAuth local CLIs (fallback / explicit override)
 
 **As of v3.3.0, both jurors invoke OAuth-authenticated local CLIs over the
 user's paid Pro subscriptions — no API keys required.**

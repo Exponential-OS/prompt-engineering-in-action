@@ -1,5 +1,5 @@
 import { describe, expect, test, spyOn } from "bun:test";
-import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import { mkdtempSync, writeFileSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -21,9 +21,18 @@ import {
   openRouterFamily,
   isFreeOpenRouterModel,
   groupFreeOpenRouterModels,
+  groupPaidOpenRouterModels,
   createOpenRouterDiscovery,
   resolveOpenRouterKey,
   runOpenRouter,
+  createSmallPanelRunner,
+  createTiebreakerRunner,
+  selectTiebreakerCandidate,
+  pickSmallPanelCandidates,
+  TIEBREAKER_FREE_PREFERENCES,
+  TIEBREAKER_PAID_PREFERENCES,
+  shouldRunShadowCompare,
+  getShadowCompareRate,
   type OpenRouterCandidate,
   type JurorResult,
   type Verdict,
@@ -769,27 +778,36 @@ describe("artifact receipt (no live jurors)", () => {
   });
 
   test.each([false, true])("CLI receipt sanitizes captured lane failures (silent=%j)", (silent) => {
-    const proc = Bun.spawnSync([
-      process.execPath, import.meta.dir + "/jury_panel.ts",
-      "--rubric", "hallucination", "--artifact", "abc", ...(silent ? ["--silent"] : []),
-    ], {
-      env: { ...process.env, PATH: "", CO_DIALECTIC_ENV: "/nonexistent-config",
-        JUDGE_PANEL_CODEX_BIN: "/no-such-directory/secret/codex" },
-      stdout: "pipe", stderr: "pipe",
-    });
-    expect(proc.exitCode).toBe(EXIT_NOT_REVIEWED);
-    const output = proc.stdout.toString() + proc.stderr.toString();
-    // The privacy property is that THIS machine's home never appears. Fixture
-    // names like "no-such-directory" are not anybody's secret.
-    if (process.env.HOME && process.env.HOME.length > 1) expect(output).not.toContain(process.env.HOME);
-    const emitted = JSON.parse(proc.stdout.toString(), (_key, value) => {
-        if (typeof value === "string" && process.env.HOME && process.env.HOME.length > 1)
-          expect(value).not.toContain(process.env.HOME);
-      return value;
-    });
-    expect(emitted.cascade.confidence_tier).toBe("n/a");
-    expect(emitted.artifact.sha256).toBe("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
-    expect(emitted.cross_family.degraded).toBe(true);
+    const tmp = mkdtempSync(join(tmpdir(), "jury-cli-san-"));
+    try {
+      const proc = Bun.spawnSync([
+        process.execPath, import.meta.dir + "/jury_panel.ts",
+        "--rubric", "hallucination", "--artifact", "abc", ...(silent ? ["--silent"] : []),
+      ], {
+        env: { ...process.env, PATH: "", CO_DIALECTIC_ENV: "/nonexistent-config",
+          CYBORG_WORKSPACE_ENV: "/nonexistent-workspace-env",
+          OPENROUTER_API_KEY: "",
+          JURY_QUALITY_LOG: join(tmp, "quality.jsonl"),
+          JURY_SHADOW_COMPARE_RATE: "0",
+          JUDGE_PANEL_CODEX_BIN: "/no-such-directory/secret/codex" },
+        stdout: "pipe", stderr: "pipe",
+      });
+      expect(proc.exitCode).toBe(EXIT_NOT_REVIEWED);
+      const output = proc.stdout.toString() + proc.stderr.toString();
+      // The privacy property is that THIS machine's home never appears. Fixture
+      // names like "no-such-directory" are not anybody's secret.
+      if (process.env.HOME && process.env.HOME.length > 1) expect(output).not.toContain(process.env.HOME);
+      const emitted = JSON.parse(proc.stdout.toString(), (_key, value) => {
+          if (typeof value === "string" && process.env.HOME && process.env.HOME.length > 1)
+            expect(value).not.toContain(process.env.HOME);
+        return value;
+      });
+      expect(emitted.cascade.confidence_tier).toBe("n/a");
+      expect(emitted.artifact.sha256).toBe("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+      expect(emitted.cross_family.degraded).toBe(true);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
   });
 
 
@@ -828,41 +846,46 @@ describe("artifact receipt (no live jurors)", () => {
   });
 
   test("emitted result preserves all ten existing keys, types and order", async () => {
-    const text = "  exact\r\n🐟  ";
-    const prompts: string[] = [];
-    const result = await runCascade("custom", text, "review", null, null,
-      "/Users/<user>/reviews/artifact.txt", {
-        small: async (prompt) => {
-          prompts.push(prompt);
-          return [juror("google", "fake-google", "uncertain"), juror("openai", "fake-openai", "pass")];
-        },
-        tiebreaker: async (prompt) => {
-          prompts.push(prompt);
-          return juror("google", "fake-tiebreaker", "pass");
-        },
+    const tmp = mkdtempSync(join(tmpdir(), "jury-keys-"));
+    try {
+      const text = "  exact\r\n🐟  ";
+      const prompts: string[] = [];
+      const result = await runCascade("custom", text, "review", null, null,
+        "/Users/<user>/reviews/artifact.txt", {
+          small: async (prompt) => {
+            prompts.push(prompt);
+            return [juror("google", "fake-google", "uncertain"), juror("openai", "fake-openai", "pass")];
+          },
+          tiebreaker: async (prompt) => {
+            prompts.push(prompt);
+            return juror("google", "fake-tiebreaker", "pass");
+          },
+        }, { qualityLogPath: join(tmp, "quality.jsonl"), shadowCompareRate: 0 });
+      const emitted = JSON.parse(JSON.stringify(result));
+      expect(Object.keys(emitted)).toEqual([
+        "version", "rubric", "persona", "cascade", "final_verdict", "final_confidence",
+        "cross_family", "all_flags", "cost_usd_estimate", "cost_vs_naive_parallel_jury_ratio", "artifact",
+      ]);
+      for (const key of ["version", "rubric", "final_verdict"]) expect(typeof emitted[key]).toBe("string");
+      expect(emitted.persona).toBeNull();
+      for (const key of ["cascade", "cross_family"]) {
+        expect(typeof emitted[key]).toBe("object");
+        expect(emitted[key]).not.toBeNull();
+        expect(Array.isArray(emitted[key])).toBe(false);
+      }
+      expect(Array.isArray(emitted.all_flags)).toBe(true);
+      for (const key of ["final_confidence", "cost_usd_estimate", "cost_vs_naive_parallel_jury_ratio"]) expect(typeof emitted[key]).toBe("number");
+      expect(prompts).toHaveLength(2);
+      expect(prompts[0]).toBe(prompts[1]);
+      expect(prompts[0]).toContain(`ARTIFACT:\n\`\`\`\n${text}\n\`\`\``);
+      expect(emitted.artifact).toEqual({
+        sha256: "86daee355a0f2a3b7e8fa47949068a93431dd13e4245895799c0a2bf364d7e62",
+        bytes: 15, source: "file", path: "artifact.txt",
       });
-    const emitted = JSON.parse(JSON.stringify(result));
-    expect(Object.keys(emitted)).toEqual([
-      "version", "rubric", "persona", "cascade", "final_verdict", "final_confidence",
-      "cross_family", "all_flags", "cost_usd_estimate", "cost_vs_naive_parallel_jury_ratio", "artifact",
-    ]);
-    for (const key of ["version", "rubric", "final_verdict"]) expect(typeof emitted[key]).toBe("string");
-    expect(emitted.persona).toBeNull();
-    for (const key of ["cascade", "cross_family"]) {
-      expect(typeof emitted[key]).toBe("object");
-      expect(emitted[key]).not.toBeNull();
-      expect(Array.isArray(emitted[key])).toBe(false);
+      expect(JSON.stringify(emitted)).not.toContain("/Users/");
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
     }
-    expect(Array.isArray(emitted.all_flags)).toBe(true);
-    for (const key of ["final_confidence", "cost_usd_estimate", "cost_vs_naive_parallel_jury_ratio"]) expect(typeof emitted[key]).toBe("number");
-    expect(prompts).toHaveLength(2);
-    expect(prompts[0]).toBe(prompts[1]);
-    expect(prompts[0]).toContain(`ARTIFACT:\n\`\`\`\n${text}\n\`\`\``);
-    expect(emitted.artifact).toEqual({
-      sha256: "86daee355a0f2a3b7e8fa47949068a93431dd13e4245895799c0a2bf364d7e62",
-      bytes: 15, source: "file", path: "artifact.txt",
-    });
-    expect(JSON.stringify(emitted)).not.toContain("/Users/");
   });
 });
 
@@ -909,5 +932,476 @@ describe("XOS-474: privacy is structural, emission is byte-exact", () => {
     expect(out).not.toContain("xos474-absent-dir");
     expect(out).toContain("a.diff");
     expect(out).toContain("ENOENT");
+  });
+});
+
+// ── XOS-521 Stage B: OpenRouter default lane, tiered tiebreaker, telemetry, shadow compare ──
+
+describe("XOS-521 Stage B: OpenRouter default cascade", () => {
+  test("AC1: OPENROUTER_API_KEY unset uses agy+codex and never touches OpenRouter", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "jury-ac1-"));
+    try {
+      let discoverCalls = 0;
+      let openRouterCalls = 0;
+      let googleCalls = 0;
+      let codexCalls = 0;
+      const small = createSmallPanelRunner({
+        key: "",
+        discover: async () => { discoverCalls++; return { reachable: false, byFamily: {}, excluded: [], down_lane: null }; },
+        runOpenRouterFn: async () => { openRouterCalls++; return juror("scaledown", "m", "pass"); },
+        runGoogleFn: async () => { googleCalls++; return juror("google", "gemini-flash", "pass"); },
+        runCodexFn: async () => { codexCalls++; return juror("openai", "gpt-5.4", "pass"); },
+      });
+      const tiebreaker = createTiebreakerRunner({ key: "" });
+      const res = await runCascade("hallucination", "test", null, null, null, null,
+        { small, tiebreaker }, { qualityLogPath: join(tmp, "q.jsonl"), shadowCompareRate: 0 });
+      expect(discoverCalls).toBe(0);
+      expect(openRouterCalls).toBe(0);
+      expect(googleCalls).toBe(1);
+      expect(codexCalls).toBe(1);
+      expect(res.cascade.panel_source).toBe("agy-codex-fallback");
+      expect(res.cross_family.distinct_families_returned).toBe(2);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("AC2 & AC4: OPENROUTER_API_KEY set with 2 reachable free families skips agy/codex and reports real families at $0", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "jury-ac2-"));
+    try {
+      let googleCalls = 0;
+      let codexCalls = 0;
+      const discover = async () => ({
+        reachable: true,
+        byFamily: {
+          scaledown: [freeModel("scaledown/toolcall-fast:free")],
+          "z-ai": [freeModel("z-ai/glm-5.3:free")],
+        },
+        paidByFamily: {},
+        excluded: [],
+        down_lane: null,
+      });
+      const small = createSmallPanelRunner({
+        key: "or-key",
+        discover,
+        runOpenRouterFn: async (m) => {
+          const id = typeof m === "string" ? m : m.id;
+          const fam = id.split("/")[0]!;
+          return juror(fam, id, "pass", { confidence: 92, tokens_in: 500, tokens_out: 40 });
+        },
+        runGoogleFn: async () => { googleCalls++; return juror("google", "gemini-flash", "pass"); },
+        runCodexFn: async () => { codexCalls++; return juror("openai", "gpt-5.4", "pass"); },
+      });
+      const tiebreaker = createTiebreakerRunner({ key: "or-key", discover });
+      const res = await runCascade("hallucination", "test", null, null, null, null,
+        { small, tiebreaker }, { qualityLogPath: join(tmp, "q.jsonl"), shadowCompareRate: 0 });
+      expect(googleCalls).toBe(0);
+      expect(codexCalls).toBe(0);
+      expect(res.cascade.panel_source).toBe("openrouter-default");
+      expect(res.cascade.stage_1_small_fish.map((j) => j.family)).toEqual(["scaledown", "z-ai"]);
+      expect(res.cross_family.distinct_families_returned).toBe(2);
+      expect(res.cost_usd_estimate).toBe(0);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("AC5 & AC11: OpenRouter unreachable or privacy exclusion (<2 families) falls back to agy+codex with down_lane reason", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "jury-ac5-"));
+    try {
+      const privacyDiscovery = groupFreeOpenRouterModels(
+        [freeModel("scaledown/toolcall-fast:free"), freeModel("z-ai/glm-5.3:free")],
+        [zdrEndpoint("scaledown/toolcall-fast:free"), zdrEndpoint("z-ai/glm-5.3:free", "host/us", true)],
+      );
+      expect(privacyDiscovery.reachable).toBe(false);
+      expect(privacyDiscovery.down_lane?.reason).toContain("privacy exclusion");
+
+      const small = createSmallPanelRunner({
+        key: "bad-key",
+        discover: async () => privacyDiscovery,
+        runGoogleFn: async () => juror("google", "gemini-flash", "pass"),
+        runCodexFn: async () => juror("openai", "gpt-5.4", "pass"),
+      });
+      const tiebreaker = createTiebreakerRunner({ key: "bad-key" });
+      const res = await runCascade("hallucination", "test", null, null, null, null,
+        { small, tiebreaker }, { qualityLogPath: join(tmp, "q.jsonl"), shadowCompareRate: 0 });
+      expect(res.cascade.panel_source).toBe("agy-codex-fallback");
+      expect(res.cross_family.distinct_families_returned).toBe(2);
+      expect(res.cross_family.degraded).toBe(false);
+      expect(res.cross_family.down_lanes.some((d) => d.family === "openrouter" && d.reason.includes("privacy exclusion"))).toBe(true);
+      expect(res.all_flags.some((f) => f.startsWith("OPENROUTER_FALLBACK:") && f.includes("privacy exclusion"))).toBe(true);
+
+      // Invocation-time failure (e.g. HTTP 401 invalid key) also falls back to agy+codex
+      const smallInvFail = createSmallPanelRunner({
+        key: "invalid-key",
+        discover: async () => ({
+          reachable: true,
+          byFamily: { scaledown: [freeModel("scaledown/toolcall-fast:free")], "z-ai": [freeModel("z-ai/glm-5.3:free")] },
+          excluded: [],
+          down_lane: null,
+        }),
+        runOpenRouterFn: async (m) => juror("scaledown", typeof m === "string" ? m : m.id, "error", { error: "OpenRouter HTTP 401" }),
+        runGoogleFn: async () => juror("google", "gemini-flash", "pass"),
+        runCodexFn: async () => juror("openai", "gpt-5.4", "pass"),
+      });
+      const res2 = await runCascade("hallucination", "test", null, null, null, null,
+        { small: smallInvFail, tiebreaker }, { qualityLogPath: join(tmp, "q.jsonl"), shadowCompareRate: 0 });
+      expect(res2.cascade.panel_source).toBe("agy-codex-fallback");
+      expect(res2.all_flags.some((f) => f.includes("401"))).toBe(true);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("AC6: Tiebreaker prefers free family-distinct model and reports $0", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "jury-ac6-"));
+    try {
+      const discover = async () => ({
+        reachable: true,
+        byFamily: {
+          scaledown: [freeModel("scaledown/toolcall-fast:free")],
+          "z-ai": [freeModel("z-ai/glm-5.3:free")],
+          nvidia: [freeModel("nvidia/nemotron-fast:free")],
+        },
+        paidByFamily: {
+          anthropic: [{ id: "anthropic/claude-haiku-5.5", pricing: { prompt: "0.0000001", completion: "0.0000005" } }],
+        },
+        excluded: [],
+        down_lane: null,
+      });
+      const small = createSmallPanelRunner({
+        key: "or-key",
+        discover,
+        runOpenRouterFn: async (m) => {
+          const id = typeof m === "string" ? m : m.id;
+          return juror(id.split("/")[0]!, id, id.startsWith("scaledown") ? "pass" : "fail", { confidence: 90 });
+        },
+      });
+      const tiebreaker = createTiebreakerRunner({
+        key: "or-key",
+        discover,
+        runOpenRouterFn: async (m) => {
+          const id = typeof m === "string" ? m : m.id;
+          return juror(id.split("/")[0]!, id, "pass", { confidence: 88 });
+        },
+      });
+      const res = await runCascade("hallucination", "test", null, null, null, null,
+        { small, tiebreaker }, { qualityLogPath: join(tmp, "q.jsonl"), shadowCompareRate: 0 });
+      expect(res.cascade.escalated).toBe(true);
+      expect(res.cascade.stage_2_tiebreaker?.family).toBe("nvidia");
+      expect(res.cascade.tiebreaker_tier).toBe("openrouter-free");
+      expect(res.cost_usd_estimate).toBe(0);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("AC7: When no free model is family-distinct, tiebreaker falls through to paid OpenRouter model with non-zero cost", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "jury-ac7-"));
+    try {
+      const discover = async () => ({
+        reachable: true,
+        byFamily: {
+          scaledown: [freeModel("scaledown/toolcall-fast:free")],
+          "z-ai": [freeModel("z-ai/glm-5.3:free")],
+        },
+        paidByFamily: {
+          anthropic: [{ id: "anthropic/claude-haiku-5.5", pricing: { prompt: "0.0001", completion: "0.0005" } }],
+        },
+        excluded: [],
+        down_lane: null,
+      });
+      const small = createSmallPanelRunner({
+        key: "or-key",
+        discover,
+        runOpenRouterFn: async (m) => {
+          const id = typeof m === "string" ? m : m.id;
+          return juror(id.split("/")[0]!, id, id.startsWith("scaledown") ? "pass" : "fail", { confidence: 90 });
+        },
+      });
+      const tiebreaker = createTiebreakerRunner({
+        key: "or-key",
+        discover,
+        runOpenRouterFn: async (m) => {
+          const id = typeof m === "string" ? m : m.id;
+          return juror(id.split("/")[0]!, id, "fail", { confidence: 92, tokens_in: 1000, tokens_out: 100 });
+        },
+      });
+      const res = await runCascade("hallucination", "test", null, null, null, null,
+        { small, tiebreaker }, { qualityLogPath: join(tmp, "q.jsonl"), shadowCompareRate: 0 });
+      expect(res.cascade.tiebreaker_tier).toBe("openrouter-paid");
+      expect(res.cascade.stage_2_tiebreaker?.model).toBe("anthropic/claude-haiku-5.5");
+      expect(["scaledown", "z-ai"]).not.toContain(res.cascade.stage_2_tiebreaker?.family);
+      expect(res.cost_usd_estimate).toBeGreaterThan(0);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("AC8 & AC12: Paid tiebreaker enforces strict ZDR; when no family-distinct ZDR candidate exists, falls through to agy/codex", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "jury-ac8-"));
+    try {
+      // Only paid family-distinct candidate has safety_retention: true -> excluded by groupPaidOpenRouterModels
+      const paidByFamily = groupPaidOpenRouterModels(
+        [{ id: "anthropic/claude-haiku-5.5", pricing: { prompt: "0.0001", completion: "0.0005" } }],
+        [zdrEndpoint("anthropic/claude-haiku-5.5", "anthropic/us", true)],
+      );
+      expect(Object.keys(paidByFamily)).toEqual([]);
+
+      const discover = async () => ({
+        reachable: true,
+        byFamily: {
+          scaledown: [freeModel("scaledown/toolcall-fast:free")],
+          "z-ai": [freeModel("z-ai/glm-5.3:free")],
+        },
+        paidByFamily,
+        excluded: [],
+        down_lane: null,
+      });
+      const small = createSmallPanelRunner({
+        key: "or-key",
+        discover,
+        runOpenRouterFn: async (m) => {
+          const id = typeof m === "string" ? m : m.id;
+          return juror(id.split("/")[0]!, id, id.startsWith("scaledown") ? "pass" : "fail", { confidence: 90 });
+        },
+      });
+      const tiebreaker = createTiebreakerRunner({
+        key: "or-key",
+        discover,
+        runGoogleFn: async () => juror("google", "gemini-pro", "pass", { confidence: 91 }),
+      });
+      const res = await runCascade("hallucination", "test", null, null, null, null,
+        { small, tiebreaker }, { qualityLogPath: join(tmp, "q.jsonl"), shadowCompareRate: 0 });
+      expect(res.cascade.tiebreaker_tier).toBe("agy-codex-fallback");
+      expect(res.cascade.stage_2_tiebreaker?.family).toBe("google");
+      expect(res.all_flags).toContain("TIEBREAKER_TIER:agy-codex-fallback");
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("AC9: Preference-list selection favors latency-first curated order over context window or discovery order", () => {
+    const byFamily: Record<string, OpenRouterCandidate[]> = {
+      slowbig: [{ id: "slowbig/giant-1m-ctx", pricing: { prompt: "0.00001", completion: "0.00002" } }],
+      anthropic: [{ id: "anthropic/claude-haiku-5.5", pricing: { prompt: "0.0000001", completion: "0.0000005" } }],
+      openai: [{ id: "openai/gpt-6-luna", pricing: { prompt: "0.0000001", completion: "0.0000005" } }],
+    };
+    const pick = selectTiebreakerCandidate(byFamily, ["scaledown", "z-ai"], TIEBREAKER_PAID_PREFERENCES);
+    expect(pick?.candidate.id).toBe("anthropic/claude-haiku-5.5");
+    expect(pick?.curatedMiss).toBe(false);
+  });
+
+  test("AC13: Stale curated tiebreaker list degrades within its own tier (free -> free), never skips to paid or agy/codex", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "jury-ac13-"));
+    try {
+      const discover = async () => ({
+        reachable: true,
+        byFamily: {
+          scaledown: [freeModel("scaledown/toolcall-fast:free")],
+          "z-ai": [freeModel("z-ai/glm-5.3:free")],
+          newlab: [freeModel("newlab/unlisted-fast:free")],
+        },
+        paidByFamily: {
+          anthropic: [{ id: "anthropic/claude-haiku-5.5", pricing: { prompt: "0.0001", completion: "0.0005" } }],
+        },
+        excluded: [],
+        down_lane: null,
+      });
+      const small = createSmallPanelRunner({
+        key: "or-key",
+        discover,
+        runOpenRouterFn: async (m) => {
+          const id = typeof m === "string" ? m : m.id;
+          return juror(id.split("/")[0]!, id, id.startsWith("scaledown") ? "pass" : "fail", { confidence: 90 });
+        },
+      });
+      const tiebreaker = createTiebreakerRunner({
+        key: "or-key",
+        discover,
+        runOpenRouterFn: async (m) => {
+          const id = typeof m === "string" ? m : m.id;
+          return juror(id.split("/")[0]!, id, "pass", { confidence: 88 });
+        },
+      });
+      const res = await runCascade("hallucination", "test", null, null, null, null,
+        { small, tiebreaker }, { qualityLogPath: join(tmp, "q.jsonl"), shadowCompareRate: 0 });
+      expect(res.cascade.tiebreaker_tier).toBe("openrouter-free");
+      expect(res.cascade.stage_2_tiebreaker?.model).toBe("newlab/unlisted-fast:free");
+      expect(res.all_flags).toContain("TIEBREAKER_CURATED_LIST_MISSED:free");
+      expect(res.cost_usd_estimate).toBe(0);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("AC14: Aggregation and computeFinalVerdict behave identically for OpenRouter-default and agy/codex-fallback", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "jury-ac14-"));
+    try {
+      const orRes = await runCascade("hallucination", "x", null, null, null, null, {
+        small: async () => [juror("scaledown", "m1", "pass", { confidence: 90 }), juror("z-ai", "m2", "pass", { confidence: 84 })],
+        tiebreaker: async () => juror("nvidia", "m3", "pass"),
+      }, { qualityLogPath: join(tmp, "q.jsonl"), shadowCompareRate: 0 });
+      const cliRes = await runCascade("hallucination", "x", null, null, null, null, {
+        small: async () => [juror("google", "g1", "pass", { confidence: 90 }), juror("openai", "o1", "pass", { confidence: 84 })],
+        tiebreaker: async () => juror("google", "g2", "pass"),
+      }, { qualityLogPath: join(tmp, "q.jsonl"), shadowCompareRate: 0 });
+      expect(orRes.final_verdict).toBe("pass");
+      expect(cliRes.final_verdict).toBe("pass");
+      expect(orRes.final_confidence).toBe(cliRes.final_confidence);
+      expect(orRes.cascade.escalated).toBe(false);
+      expect(cliRes.cascade.escalated).toBe(false);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("AC16: Quality log appends 1 valid JSONL record per cascade run with required schema", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "jury-ac16-"));
+    const logPath = join(tmp, "quality.jsonl");
+    try {
+      for (let i = 0; i < 5; i++) {
+        const isOr = i < 3;
+        await runCascade("hallucination", `artifact-${i}`, null, null, null, null, {
+          small: async () => isOr
+            ? [juror("scaledown", "m1", "pass", { confidence: 90 }), juror("z-ai", "m2", "pass", { confidence: 88 })]
+            : [juror("google", "g1", "pass", { confidence: 90 }), juror("openai", "o1", "pass", { confidence: 88 })],
+          tiebreaker: async () => juror("nvidia", "m3", "pass"),
+        }, { qualityLogPath: logPath, shadowCompareRate: 0 });
+      }
+      const lines = readFileSync(logPath, "utf-8").trim().split("\n");
+      expect(lines).toHaveLength(5);
+      for (const line of lines) {
+        const rec = JSON.parse(line);
+        expect(["openrouter-default", "agy-codex-fallback"]).toContain(rec.panel_source);
+        expect(Array.isArray(rec.jurors)).toBe(true);
+        expect(rec.jurors[0]).toHaveProperty("model");
+        expect(rec.jurors[0]).toHaveProperty("family");
+        expect(rec.jurors[0]).toHaveProperty("verdict");
+        expect(rec.jurors[0]).toHaveProperty("confidence");
+        expect(rec).toHaveProperty("final_verdict");
+        expect(typeof rec.escalated).toBe("boolean");
+        expect(typeof rec.cost_usd_estimate).toBe("number");
+      }
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("AC17 & AC19: Shadow-compare sampling is deterministic and logs agreement without changing primary verdict", async () => {
+    expect(shouldRunShadowCompare(0, () => 0)).toBe(false);
+    expect(shouldRunShadowCompare(1, () => 0.999)).toBe(true);
+    expect(shouldRunShadowCompare(0.2, () => 0.19)).toBe(true);
+    expect(shouldRunShadowCompare(0.2, () => 0.2)).toBe(false);
+    expect(getShadowCompareRate({})).toBe(0.2);
+
+    const tmp = mkdtempSync(join(tmpdir(), "jury-ac17-"));
+    const logPath = join(tmp, "quality.jsonl");
+    try {
+      let shadowPromise: Promise<void> | undefined;
+      const res = await runCascade("hallucination", "shadow-test", null, null, null, null, {
+        small: async () => [
+          juror("scaledown", "m1", "pass", { confidence: 90 }),
+          juror("z-ai", "m2", "pass", { confidence: 90 }),
+        ],
+        tiebreaker: async () => juror("nvidia", "m3", "pass"),
+      }, {
+        qualityLogPath: logPath,
+        shadowCompareRate: 1,
+        shadowSmall: async () => [
+          juror("google", "g1", "fail", { confidence: 95 }),
+          juror("openai", "o1", "fail", { confidence: 95 }),
+        ],
+        onShadowPromise: (p) => { shadowPromise = p; },
+      });
+      expect(res.final_verdict).toBe("pass");
+      await shadowPromise;
+      const lines = readFileSync(logPath, "utf-8").trim().split("\n").map((l) => JSON.parse(l));
+      expect(lines).toHaveLength(2);
+      const shadowRec = lines.find((r) => r.type === "shadow_compare");
+      expect(shadowRec).toBeDefined();
+      expect(shadowRec.primary_verdict).toBe("pass");
+      expect(shadowRec.shadow_verdict).toBe("fail");
+      expect(shadowRec.agreement).toBe(false);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("AC18: Real CLI subprocess flushes shadow_compare record to disk before exiting", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "jury-ac18-"));
+    const logPath = join(tmp, "quality.jsonl");
+    const preloadPath = join(tmp, "preload.ts");
+    const agyMock = join(tmp, "agy");
+    const codexMock = join(tmp, "codex");
+    try {
+      writeFileSync(agyMock, '#!/bin/sh\nif [ "$1" = "models" ]; then\n  echo "Gemini 3.5 Flash (Low)"\n  echo "Gemini 3.1 Pro (High)"\n  exit 0\nfi\necho \'{"verdict":"fail","confidence":91,"flags":[]}\'\n', { mode: 0o755 });
+      writeFileSync(codexMock, '#!/bin/sh\nOUT=""\nwhile [ "$#" -gt 0 ]; do\n  if [ "$1" = "--output-last-message" ]; then OUT="$2"; shift 2; else shift; fi\ndone\necho \'{"verdict":"fail","confidence":92,"flags":[]}\' > "$OUT"\n', { mode: 0o755 });
+      writeFileSync(preloadPath, `
+globalThis.fetch = async (url) => {
+  const u = String(url);
+  if (u.includes("/models")) {
+    return Response.json({ data: [
+      { id: "scaledown/toolcall-fast:free", pricing: { prompt: "0", completion: "0" } },
+      { id: "z-ai/glm-5.3:free", pricing: { prompt: "0", completion: "0" } },
+    ] });
+  }
+  if (u.includes("/endpoints/zdr")) {
+    return Response.json({ data: [
+      { model_id: "scaledown/toolcall-fast:free", tag: "scaledown/us", safety_retention: false },
+      { model_id: "z-ai/glm-5.3:free", tag: "decart/fp4", safety_retention: false },
+    ] });
+  }
+  return Response.json({
+    choices: [{ message: { content: '{"verdict":"pass","confidence":90,"flags":[]}' } }],
+    usage: { prompt_tokens: 10, completion_tokens: 5 },
+  });
+};
+`);
+      const proc = Bun.spawnSync([
+        process.execPath, "--preload", preloadPath, import.meta.dir + "/jury_panel.ts",
+        "--rubric", "hallucination", "--artifact", "subprocess-shadow-test", "--silent",
+      ], {
+        env: {
+          ...process.env,
+          PATH: `${tmp}:/usr/bin:/bin`,
+          OPENROUTER_API_KEY: "test-key",
+          JURY_QUALITY_LOG: logPath,
+          JURY_SHADOW_COMPARE_RATE: "1",
+          JUDGE_PANEL_AGY_BIN: agyMock,
+          JUDGE_PANEL_CODEX_BIN: codexMock,
+          CO_DIALECTIC_ENV: "/nonexistent-config",
+        },
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      expect(proc.exitCode).toBe(EXIT_OK);
+      const emitted = JSON.parse(proc.stdout.toString());
+      expect(emitted.final_verdict).toBe("pass");
+      const lines = readFileSync(logPath, "utf-8").trim().split("\n").map((l) => JSON.parse(l));
+      expect(lines.some((r) => r.type === "shadow_compare" && r.agreement === false)).toBe(true);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("AC20: Failed quality-log write does not fail cascade and surfaces on stderr + JSON output", async () => {
+    const unwritablePath = join(tmpdir(), "jury-nonexistent-dir-ac20", "nested", "quality.jsonl");
+    const stderrWrites: string[] = [];
+    const spy = spyOn(process.stderr, "write").mockImplementation(((chunk: string | Uint8Array) => {
+      stderrWrites.push(String(chunk));
+      return true;
+    }) as typeof process.stderr.write);
+    try {
+      const res = await runCascade("hallucination", "test", null, null, null, null, {
+        small: async () => [juror("scaledown", "m1", "pass", { confidence: 90 }), juror("z-ai", "m2", "pass", { confidence: 90 })],
+        tiebreaker: async () => juror("nvidia", "m3", "pass"),
+      }, { qualityLogPath: unwritablePath, shadowCompareRate: 0 });
+      expect(res.final_verdict).toBe("pass");
+      expect(res.quality_log_write_error).toBeTruthy();
+      expect(stderrWrites.some((s) => s.includes("QUALITY LOG WRITE FAILED"))).toBe(true);
+    } finally {
+      spy.mockRestore();
+    }
   });
 });
