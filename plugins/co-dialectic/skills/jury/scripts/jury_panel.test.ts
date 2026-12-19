@@ -1,5 +1,5 @@
 import { describe, expect, test, spyOn } from "bun:test";
-import { mkdtempSync, writeFileSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, writeFileSync, readFileSync, rmSync, renameSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -1262,7 +1262,7 @@ describe("XOS-521 Stage B: OpenRouter default cascade", () => {
     try {
       for (let i = 0; i < 5; i++) {
         const isOr = i < 3;
-        await runCascade("hallucination", `artifact-${i}`, null, null, null, null, {
+        await runCascade("hallucination", "same artifact", null, null, null, null, {
           small: async () => isOr
             ? [juror("scaledown", "m1", "pass", { confidence: 90 }), juror("z-ai", "m2", "pass", { confidence: 88 })]
             : [juror("google", "g1", "pass", { confidence: 90 }), juror("openai", "o1", "pass", { confidence: 88 })],
@@ -1271,6 +1271,7 @@ describe("XOS-521 Stage B: OpenRouter default cascade", () => {
       }
       const lines = readFileSync(logPath, "utf-8").trim().split("\n");
       expect(lines).toHaveLength(5);
+      expect(new Set(lines.map((line) => JSON.parse(line).run_id)).size).toBe(5);
       for (const line of lines) {
         const rec = JSON.parse(line);
         expect(["openrouter-default", "agy-codex-fallback"]).toContain(rec.panel_source);
@@ -1328,15 +1329,33 @@ describe("XOS-521 Stage B: OpenRouter default cascade", () => {
     }
   });
 
-  test("AC18: Real CLI subprocess flushes shadow_compare record to disk before exiting", () => {
+  test("AC18: CLI emits stdout before the shadow completes and appends before exit", async () => {
     const tmp = mkdtempSync(join(tmpdir(), "jury-ac18-"));
     const logPath = join(tmp, "quality.jsonl");
     const preloadPath = join(tmp, "preload.ts");
     const agyMock = join(tmp, "agy");
     const codexMock = join(tmp, "codex");
+    const releaseShadow = join(tmp, "release-shadow");
+    const shadowStarted = join(tmp, "shadow-started");
     try {
       writeFileSync(agyMock, '#!/bin/sh\nif [ "$1" = "models" ]; then\n  echo "Gemini 3.5 Flash (Low)"\n  echo "Gemini 3.1 Pro (High)"\n  exit 0\nfi\necho \'{"verdict":"fail","confidence":91,"flags":[]}\'\n', { mode: 0o755 });
-      writeFileSync(codexMock, '#!/bin/sh\nOUT=""\nwhile [ "$#" -gt 0 ]; do\n  if [ "$1" = "--output-last-message" ]; then OUT="$2"; shift 2; else shift; fi\ndone\necho \'{"verdict":"fail","confidence":92,"flags":[]}\' > "$OUT"\n', { mode: 0o755 });
+      writeFileSync(codexMock, `#!/bin/sh
+if [ "$1" = "exec" ]; then
+  touch "$SHADOW_STARTED"
+  for attempt in $(seq 1 200); do
+    [ -f "$RELEASE_SHADOW" ] && break
+    sleep 0.02
+  done
+  [ -f "$RELEASE_SHADOW" ] || exit 1
+fi
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "--output-last-message" ]; then
+    echo '{"verdict":"fail","confidence":92,"flags":[]}' > "$2"
+    exit 0
+  fi
+  shift
+done
+`, { mode: 0o755 });
       writeFileSync(preloadPath, `
 globalThis.fetch = async (url) => {
   const u = String(url);
@@ -1358,7 +1377,7 @@ globalThis.fetch = async (url) => {
   });
 };
 `);
-      const proc = Bun.spawnSync([
+      const proc = Bun.spawn([
         process.execPath, "--preload", preloadPath, import.meta.dir + "/jury_panel.ts",
         "--rubric", "hallucination", "--artifact", "subprocess-shadow-test", "--silent",
       ], {
@@ -1371,22 +1390,47 @@ globalThis.fetch = async (url) => {
           JUDGE_PANEL_AGY_BIN: agyMock,
           JUDGE_PANEL_CODEX_BIN: codexMock,
           CO_DIALECTIC_ENV: "/nonexistent-config",
+          RELEASE_SHADOW: releaseShadow,
+          SHADOW_STARTED: shadowStarted,
         },
         stdout: "pipe",
         stderr: "pipe",
       });
-      expect(proc.exitCode).toBe(EXIT_OK);
-      const emitted = JSON.parse(proc.stdout.toString());
-      expect(emitted.final_verdict).toBe("pass");
-      const lines = readFileSync(logPath, "utf-8").trim().split("\n").map((l) => JSON.parse(l));
-      expect(lines.some((r) => r.type === "shadow_compare" && r.agreement === false)).toBe(true);
+      const stderr = new Response(proc.stderr).text();
+      const reader = proc.stdout.pipeThrough(new TextDecoderStream()).getReader();
+      try {
+        let receipt = "";
+        while (!receipt.includes("\n")) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          receipt += value;
+        }
+        const emitted = JSON.parse(receipt);
+        expect(emitted.final_verdict).toBe("pass");
+        expect(proc.exitCode).toBeNull();
+        expect(readFileSync(logPath, "utf-8").trim().split("\n")).toHaveLength(1);
+        writeFileSync(releaseShadow, "");
+        expect(await proc.exited).toBe(EXIT_OK);
+        expect(await stderr).toBe("");
+        expect(existsSync(shadowStarted)).toBe(true);
+        const [primary, shadow] = readFileSync(logPath, "utf-8").trim().split("\n").map((l) => JSON.parse(l));
+        expect(primary.run_id).toBe(emitted.cascade.run_id);
+        expect(shadow).toMatchObject({ type: "shadow_compare", agreement: false, run_id: primary.run_id });
+      } finally {
+        proc.kill();
+        await proc.exited;
+        await reader.cancel();
+      }
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }
   });
 
   test("AC20: Failed quality-log write does not fail cascade and surfaces on stderr + JSON output", async () => {
-    const unwritablePath = join(tmpdir(), "jury-nonexistent-dir-ac20", "nested", "quality.jsonl");
+    const tmp = mkdtempSync(join(tmpdir(), "jury-ac20-"));
+    const blockingParent = join(tmp, "private-parent");
+    const unwritablePath = join(blockingParent, "quality.jsonl");
+    mkdirSync(unwritablePath, { recursive: true });
     const stderrWrites: string[] = [];
     const spy = spyOn(process.stderr, "write").mockImplementation(((chunk: string | Uint8Array) => {
       stderrWrites.push(String(chunk));
@@ -1398,10 +1442,223 @@ globalThis.fetch = async (url) => {
         tiebreaker: async () => juror("nvidia", "m3", "pass"),
       }, { qualityLogPath: unwritablePath, shadowCompareRate: 0 });
       expect(res.final_verdict).toBe("pass");
-      expect(res.quality_log_write_error).toBeTruthy();
-      expect(stderrWrites.some((s) => s.includes("QUALITY LOG WRITE FAILED"))).toBe(true);
+      expect(res.quality_log_write_error).toBe("quality.jsonl: EISDIR");
+      expect(stderrWrites).toEqual(["[jury] QUALITY LOG WRITE FAILED: quality.jsonl: EISDIR\n"]);
+      expect(serializeOutput(res)).not.toContain(blockingParent);
     } finally {
       spy.mockRestore();
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("XOS-521 jury review regressions", () => {
+  const small = async () => [juror("scaledown", "m1", "pass"), juror("z-ai", "m2", "fail")];
+  const paid = { id: "google/paid", pricing: { prompt: "0.001", completion: "0.002" } };
+  const idOf = (model: string | OpenRouterCandidate) => typeof model === "string" ? model : model.id;
+
+  test("new curated families must first pass live endpoint eligibility", () => {
+    const models = [freeModel("scaledown/toolcall-fast:free"), freeModel("z-ai/glm-5.3:free"),
+      freeModel("nvidia/nemotron-3.5-lightning:free"), freeModel("google/gemma-4-26b-a4b-it:free")];
+    const endpoints = models.slice(0, 2).map(({ id }) => zdrEndpoint(id));
+    const pick = (report: ReturnType<typeof groupFreeOpenRouterModels>) =>
+      selectTiebreakerCandidate(report.byFamily, [" ScaleDown ", "Z-AI"], TIEBREAKER_FREE_PREFERENCES);
+    expect(pick(groupFreeOpenRouterModels(models, endpoints))).toBeNull();
+    expect(pick(groupFreeOpenRouterModels(models, [...endpoints, zdrEndpoint(models[2]!.id)])))
+      .toMatchObject({ family: "nvidia", curatedMiss: false });
+  });
+
+  test.each(["", "configured"])("CLI tiebreaker excludes both returned families (key: %j)", async (key) => {
+    const calls: string[] = [];
+    const tiebreaker = createTiebreakerRunner({
+      key,
+      discover: async () => { throw new Error("private connection detail"); },
+      runGoogleFn: async () => { calls.push("google"); return juror("google", "m", "pass"); },
+      runCodexFn: async () => { calls.push("openai"); return juror("openai", "m", "pass"); },
+    });
+    expect(await tiebreaker("review", undefined, { excludeFamilies: [" Google ", "openai"] }))
+      .toMatchObject({ verdict: "error", flags: ["TIEBREAKER_NO_DISTINCT_FAMILY"] });
+    expect(calls).toEqual([]);
+    expect((await tiebreaker("review", undefined, { excludeFamilies: ["google"] })).family).toBe("openai");
+    expect((await tiebreaker("review", undefined, { excludeFamilies: ["openai"] })).family).toBe("google");
+    expect(calls).toEqual(["openai", "google"]);
+    expect((await tiebreaker("review", "gemini-explicit", { excludeFamilies: ["google", "openai"] })).family)
+      .toBe("google");
+  });
+
+  test.each(["discovery", "juror"])("sampled primary fallback handles a rejected %s without launching shadow", async (failure) => {
+    const calls: string[] = [];
+    const runner = createSmallPanelRunner({
+      key: "configured",
+      discover: async () => {
+        if (failure === "discovery") throw new Error("private detail");
+        return groupFreeOpenRouterModels([freeModel("one/m"), freeModel("two/m")],
+          [zdrEndpoint("one/m"), zdrEndpoint("two/m")]);
+      },
+      runOpenRouterFn: async (model) => {
+        if (idOf(model) === "one/m") throw new Error("private detail");
+        return juror("two", "two/m", "pass");
+      },
+      runGoogleFn: async () => { calls.push("google"); return juror("google", "g", "pass"); },
+      runCodexFn: async () => { calls.push("openai"); return juror("openai", "o", "pass"); },
+    });
+    const dir = mkdtempSync(join(tmpdir(), "jury-only-one-fallback-"));
+    try {
+      const res = await runCascade("hallucination", "review", null, null, null, null,
+        { small: runner, tiebreaker: createTiebreakerRunner({ key: "" }) }, {
+          qualityLogPath: join(dir, "quality.jsonl"), shadowCompareRate: 1,
+          shadowSmall: async () => { calls.push("shadow"); return []; },
+        });
+      expect(calls).toEqual(["google", "openai"]);
+      expect(res.cascade.panel_source).toBe("agy-codex-fallback");
+      expect(res.cross_family.down_lanes).toMatchObject(failure === "juror" ?
+        [{ family: "one", model: "one/m" }] : [{ family: "openrouter" }]);
+      expect(serializeOutput(res)).not.toContain("private detail");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test.each([true, false])("tries each eligible free model before paid and records failures (free success: %j)", async (freeSuccess) => {
+    const calls: string[] = [];
+    const tiebreaker = createTiebreakerRunner({
+      key: "configured",
+      discover: async () => ({
+        reachable: false, // Only one free family, still enough for the tiebreaker.
+        byFamily: { newlab: [freeModel("newlab/first"), freeModel("newlab/second")] },
+        paidByFamily: { google: [paid] },
+        excluded: [], down_lane: null,
+      }),
+      runOpenRouterFn: async (model) => {
+        const id = idOf(model);
+        calls.push(id);
+        if (id === "newlab/first") throw new Error("private detail");
+        return juror(id.split("/")[0]!, id, id === paid.id || !freeSuccess ? "error" : "pass");
+      },
+      runGoogleFn: async () => juror("google", "g", "pass"),
+    });
+    const dir = mkdtempSync(join(tmpdir(), "jury-free-first-"));
+    try {
+      const res = await runCascade("hallucination", "review", null, null, null, null,
+        { small, tiebreaker }, { qualityLogPath: join(dir, "quality.jsonl"), shadowCompareRate: 0 });
+      expect(calls).toEqual(["newlab/first", "newlab/second", ...(freeSuccess ? [] : [paid.id])]);
+      expect(res.cascade.tiebreaker_tier).toBe(freeSuccess ? "openrouter-free" : "agy-codex-fallback");
+      expect(res.cross_family.down_lanes.map((lane) => lane.model)).toEqual(
+        freeSuccess ? ["newlab/first"] : ["newlab/first", "newlab/second", paid.id],
+      );
+      expect(res.all_flags.includes("TIEBREAKER_CURATED_LIST_MISSED:free")).toBe(freeSuccess);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("explicit OpenRouter overrides require a key and an eligible catalog entry, and use matching pricing", async () => {
+    const calls: string[] = [];
+    const free = freeModel("openai/free-fixture");
+    const runOpenRouterFn = async (model: string | OpenRouterCandidate) => {
+      const id = idOf(model);
+      calls.push(id);
+      return juror(id.split("/")[0]!, id, "pass", { tokens_in: 10, tokens_out: 5 });
+    };
+    const tiebreaker = createTiebreakerRunner({
+      key: "configured",
+      discover: async () => ({
+        reachable: false, byFamily: { openai: [free] }, paidByFamily: { google: [paid] },
+        excluded: [], down_lane: null,
+      }),
+      runOpenRouterFn,
+      runCodexFn: async () => { calls.push("unexpected codex"); return juror("openai", "o", "error"); },
+    });
+    const dir = mkdtempSync(join(tmpdir(), "jury-override-"));
+    try {
+      for (const [id, cost] of [[free.id, 0], [paid.id, 0.02]] as const) {
+        const res = await runCascade("hallucination", "review", null, id, null, null,
+          { small, tiebreaker }, { qualityLogPath: join(dir, "quality.jsonl"), shadowCompareRate: 0 });
+        expect(res.cascade.tiebreaker_tier).toBe("explicit-override");
+        expect(res.cascade.stage_2_tiebreaker?.model).toBe(id);
+        expect(res.cost_usd_estimate).toBe(cost);
+      }
+      expect((await tiebreaker("review", "lab/excluded")).flags).toContain("OPENROUTER_OVERRIDE_UNAVAILABLE");
+      expect((await createTiebreakerRunner({ key: "", runOpenRouterFn })("review", paid.id)).flags)
+        .toContain("OPENROUTER_NOT_CONFIGURED");
+      expect(calls).toEqual([free.id, paid.id]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("default runners honor a supplied env for discovery, credentials, and escalation", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "jury-injected-env-"));
+    const authorization: string[] = [];
+    const models = [freeModel("one/m"), freeModel("two/m"), freeModel("three/m")];
+    const fetch = spyOn(globalThis, "fetch").mockImplementation(async (url, init) => {
+      if (url === modelsUrl) return Response.json({ data: models });
+      if (url === endpointsUrl) return Response.json({ data: models.map(({ id }) => zdrEndpoint(id)) });
+      authorization.push(new Headers(init?.headers).get("Authorization") ?? "");
+      const { model } = JSON.parse(String(init?.body));
+      return Response.json({ choices: [{ message: { content: JSON.stringify({
+        verdict: model === "two/m" ? "fail" : "pass", confidence: 90, flags: [],
+      }) } }] });
+    });
+    try {
+      const res = await runCascade("hallucination", "review", null, null, null, null, undefined, {
+        env: { OPENROUTER_API_KEY: "injected", JURY_QUALITY_LOG: join(dir, "new", "quality.jsonl"),
+          JURY_SHADOW_COMPARE_RATE: "0" },
+      });
+      expect(authorization).toEqual(Array(3).fill("Bearer injected"));
+      expect(res.cascade.tiebreaker_tier).toBe("openrouter-free");
+      expect(res.cascade.stage_2_tiebreaker?.family).toBe("three");
+      expect(res.quality_log_write_error).toBeUndefined();
+      expect(existsSync(join(dir, "new", "quality.jsonl"))).toBe(true);
+    } finally {
+      fetch.mockRestore();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test.each(["invocation", "append"])("shadow %s failure publishes a correlated JSON diagnostic without changing the verdict", async (failure) => {
+    const dir = mkdtempSync(join(tmpdir(), "jury-shadow-error-"));
+    const logDir = join(dir, "private-directory");
+    const logPath = join(logDir, "quality.jsonl");
+    const events: string[] = [];
+    const stderr = spyOn(process.stderr, "write").mockImplementation(((chunk: string) => {
+      events.push(chunk);
+      return true;
+    }) as typeof process.stderr.write);
+    try {
+      let shadowDone: Promise<void> | undefined;
+      const res = await runCascade("hallucination", "review", null, null, null, null, {
+        small, tiebreaker: async () => {
+          await Bun.sleep(10);
+          return juror("anthropic", "a", "pass");
+        },
+      }, {
+        qualityLogPath: logPath, shadowCompareRate: 1,
+        shadowSmall: async () => {
+          if (failure === "invocation") throw new Error("private detail");
+          return [juror("google", "g", "pass"), juror("openai", "o", "fail")];
+        },
+        shadowTiebreaker: async () => {
+          renameSync(logPath, join(dir, "first-write"));
+          mkdirSync(logPath);
+          return juror("google", "g2", "fail");
+        },
+        onShadowPromise: (promise) => { shadowDone = promise; },
+      });
+      expect(res.final_verdict).toBe("pass");
+      expect(res.quality_log_write_error).toBeUndefined();
+      expect(shadowDone).toBeDefined();
+      await shadowDone;
+      expect(events).toHaveLength(1);
+      expect(JSON.parse(events[0]!)).toMatchObject({
+        type: "shadow_compare_error", run_id: res.cascade.run_id,
+        ...(failure === "append" ? { quality_log_write_error: "quality.jsonl: EISDIR" }
+          : { error: "Shadow panel invocation failed." }),
+      });
+      expect(events[0]).not.toContain(dir);
+    } finally {
+      stderr.mockRestore();
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });

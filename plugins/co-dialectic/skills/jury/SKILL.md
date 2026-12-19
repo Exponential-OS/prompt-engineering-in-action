@@ -5,9 +5,9 @@ description: >
   "review with a panel", "cross-family review", "jury beats judge", or needs
   independent verification of an AI-generated artifact (code, spec, patent,
   copy, decision). Runs ≥2 cheap cross-family small-fish judges first
-  (Gemini-Flash + GPT-nano). If they agree with high confidence, verdict
-  stands. If they disagree or confidence is low, escalates to one expensive
-  cross-family tiebreaker. Returns verdict + confidence + which judges fired
+  (strict-ZDR free OpenRouter models or agy + codex). If they agree with high confidence, verdict
+  stands. If they disagree or confidence is low, escalates to a
+  family-distinct tiebreaker. Returns verdict + confidence + which judges fired
   + token cost.
 metadata:
   version: "3.4.0"
@@ -70,44 +70,13 @@ JSON verdict. Skip the conversational framing.
 ## The cascade
 
 ```
-┌─────────────────────────────────────────────────────────────────┐
-│  STAGE 1 — SMALL-FISH PANEL (parallel, always fires)             │
-│  ┌───────────────────┐   ┌────────────────────┐                  │
-│  │ Gemini Flash Lite │   │ GPT-5.4-nano       │                  │
-│  │ (Google family)   │   │ (OpenAI family)    │                  │
-│  └─────────┬─────────┘   └──────────┬─────────┘                  │
-│            │                        │                             │
-│            └─────────┬──────────────┘                             │
-│                      ▼                                            │
-│        ┌───────────────────────────┐                              │
-│        │  Aggregate verdicts       │                              │
-│        │  Compute agreement + conf │                              │
-│        └───────┬───────────────────┘                              │
-│                │                                                  │
-│    ┌───────────┴───────────┐                                      │
-│    ▼                       ▼                                      │
-│  AGREE + HIGH CONF     DISAGREE or LOW CONF                       │
-│  (skip escalation)     (escalate)                                 │
-└────┼───────────────────────┼─────────────────────────────────────┘
-     │                       │
-     │                       ▼
-     │       ┌──────────────────────────────────────────────┐
-     │       │  STAGE 2 — BIG-FISH TIEBREAKER (only if needed) │
-     │       │  ┌────────────────────┐                        │
-     │       │  │ GPT-5.4 (default)  │   (or Gemini 3.1 Pro)  │
-     │       │  │ cross-family vs.   │                        │
-     │       │  │  author (Claude)   │                        │
-     │       │  └──────────┬─────────┘                        │
-     │       │             ▼                                  │
-     │       │  Final verdict = tiebreaker-weighted           │
-     │       └──────────────────────┬───────────────────────┘
-     │                              │
-     └──────────┬───────────────────┘
-                ▼
-        ┌──────────────────┐
-        │  Return JSON     │
-        │  verdict packet  │
-        └──────────────────┘
+Two free, strict-ZDR OpenRouter jurors from different families
+  └─ If unavailable, use the agy + codex panel
+     ↓
+Aggregate verdicts and confidence
+  ├─ High-confidence agreement → Return the panel verdict
+  └─ Disagreement, low confidence, or insufficient verdicts
+       → Try a distinct-family tiebreaker → Return the final verdict
 ```
 
 ## Persona-driven judges (v3.4.0+)
@@ -125,9 +94,8 @@ the misplaced arrow, the inconsistent spacing, the CTA that creates
 micro-friction. The persona is a quality FLOOR, not a restriction — it
 raises scrutiny to the caliber the domain actually demands.
 
-**Persona is LAYERED ON TOP of cross-family diversity.** The two small judges
-remain Gemini (Google family) + Codex (OpenAI family); each also adopts the
-same persona lens. Cross-family guarantee is unchanged.
+Both small judges use the same persona lens. Model routing still selects
+distinct families.
 
 ### CLI option
 
@@ -197,108 +165,60 @@ now the **automatic fallback panel**.
   and family derivation leave fewer than 2 distinct families, or
 - Either OpenRouter juror fails or times out at invocation time.
 
-**Tiebreaker routing (3-tier, family-distinct from both small-fish jurors):**
-1. **Free OpenRouter** (latency-first curated preference list; degrades within
-   tier in discovery order if curated entries are stale).
-2. **Paid OpenRouter** (strict ZDR enforced; used when no free model is
-   family-distinct from both small-fish jurors).
-3. **`agy` / `codex` fallback** (when OpenRouter cannot produce a
-   family-distinct strict-ZDR tiebreaker).
+**Automatic tiebreaker routing** excludes the families that returned panel verdicts.
 
-Explicit `--tiebreaker` / `JUDGE_PANEL_DEFAULT_TIEBREAKER` overrides still win.
+1. **Free OpenRouter.** Try eligible models in curated order, then try other
+   eligible models in discovery order. Each inference request rechecks strict
+   ZDR. A successful unlisted pick records `TIEBREAKER_CURATED_LIST_MISSED:free`.
+2. **Paid OpenRouter.** After the free candidates are exhausted, try the top
+   eligible paid model under the same strict ZDR policy. A successful unlisted
+   pick records `TIEBREAKER_CURATED_LIST_MISSED:paid`.
+3. **`agy` / `codex`.** Try the remaining OAuth families, Google first. If both
+   families already gave opinions, escalation returns `error` with
+   `TIEBREAKER_NO_DISTINCT_FAMILY`. The CLI exits with code 3.
+
+An explicit `--tiebreaker` or `JUDGE_PANEL_DEFAULT_TIEBREAKER` can choose a
+family already on the panel. A slash-delimited OpenRouter model ID requires
+the API key and a matching strict-ZDR catalog entry. The request rechecks
+endpoint eligibility and the receipt uses the catalog pricing. Gemini names
+and other CLI model names select agy and codex, respectively.
 
 ### Quality telemetry & shadow comparison
 
-- **Quality log (`$JURY_QUALITY_LOG`, default `~/.co-dialectic/jury-quality-log.jsonl`):**
-  Every cascade run appends one JSONL record with `timestamp`, `version`,
-  `rubric`, `panel_source` (`"openrouter-default"` | `"agy-codex-fallback"`),
-  `jurors` (`model`, `family`, `verdict`, `confidence`), `final_verdict`,
-  `final_confidence`, `escalated`, `tiebreaker` (with `tier`),
-  `cost_usd_estimate`, and `artifact_sha256`. A failed write does not fail the
-  cascade; it writes `[jury] QUALITY LOG WRITE FAILED: <reason>` to stderr
-  and sets `quality_log_write_error` in the JSON output.
-- **Shadow comparison (`$JURY_SHADOW_COMPARE_RATE`, default `0.2`):**
-  Sampled runs execute `agy`/`codex` concurrently with OpenRouter-default,
-  write the OpenRouter-default verdict to stdout immediately, and wait to
-  exit until the shadow panel resolves and its `shadow_compare` JSONL record
-  (including `primary_verdict`, `shadow_verdict`, and `agreement`) is flushed.
-  The shadow run never influences `final_verdict`.
+- **Quality log (`$JURY_QUALITY_LOG`, default `~/.co-dialectic/jury-quality-log.jsonl`)**
+  Each cascade appends one JSONL record with `run_id`, `timestamp`, `version`,
+  `rubric`, `panel_source`, `jurors` (model, family, verdict, confidence),
+  `final_verdict`, `final_confidence`, `escalated`, `tiebreaker` (with `tier`),
+  `cost_usd_estimate`, and `artifact_sha256`. Parent directories are created
+  as needed. A failed primary append preserves the verdict and reports
+  the basename and filesystem error code in stderr and the result's
+  `quality_log_write_error` field.
+- **Shadow comparison (`$JURY_SHADOW_COMPARE_RATE`, default `0.2`)**
+  A sampled run starts the legacy agy + codex comparison after the primary
+  OpenRouter panel succeeds. The comparison can overlap primary escalation.
+  The CLI writes the primary verdict as soon as it is ready and waits for the
+  shadow append before exiting. The `shadow_compare` record shares the
+  primary record's `run_id` and records `primary_verdict`, `shadow_verdict`,
+  and `agreement`. Shadow failures emit a `shadow_compare_error` JSON event
+  on stderr with the same `run_id`. A failed shadow append includes
+  `quality_log_write_error` in that event. Stdout carries one primary result.
 
-## Auth model — OAuth local CLIs (fallback / explicit override)
+## Auth model
 
-**As of v3.3.0, both jurors invoke OAuth-authenticated local CLIs over the
-user's paid Pro subscriptions — no API keys required.**
+OpenRouter requires `OPENROUTER_API_KEY`. The fallback and CLI overrides
+use authenticated local subscriptions.
 
-| Family | CLI | OAuth source | Pre-condition |
-|---|---|---|---|
-| Google | `agy` | Antigravity OAuth | Ultra entitlement |
-| OpenAI | `codex exec` | `codex login` → `~/.codex/auth.json` | ChatGPT Plus / Pro subscription |
-
-The script strips `OPENAI_API_KEY`, `GEMINI_API_KEY`, `GOOGLE_API_KEY`, and
-`GOOGLE_GENAI_API_KEY` from the subprocess env to force the CLIs onto the
-OAuth path (otherwise they silently fall back to API billing).
-
-### API fallback (v3.2.0+) — opt-in, CLI-not-installed only
-
-The cascade does NOT silently fall back to paid API billing. Fallback is
-**off by default** and gated by a tightened approval semantic:
-
-| CLI binary state | Approval flag set? | Behavior |
+| Family | CLI | OAuth source |
 |---|---|---|
-| Not on PATH (binary missing) | No | `verdict=error, flags=[CLI_NOT_INSTALLED]` |
-| Not on PATH (binary missing) | Yes | API fallback fires; `flags=[API_FALLBACK_USED, ...]` |
-| On PATH but auth fails / runtime error / non-zero exit | Either | `verdict=error` with the specific CLI error. **No fallback.** |
-| On PATH and runs successfully | N/A | CLI used (existing OAuth path) |
+| Google | `agy` | Antigravity OAuth |
+| OpenAI | `codex exec` | `codex login` |
 
-The principle: API fallback exists only for the case where the user has
-genuinely not installed the CLI yet (e.g., a fresh machine, or running
-from CI). CLI installed but failing means the CLI setup is broken — fix
-that, do not silently mask via paid API.
+The runner strips Google and OpenAI API keys from the respective CLI
+environments. Missing or failing CLIs return lane errors.
 
-**Approval can be set via:**
-- CLI flags on `bun run jury_panel.ts`:
-  - `--api-fallback-approved` (master gate — both lanes)
-  - `--api-fallback-approved-gemini` (Gemini lane only)
-  - `--api-fallback-approved-openai` (OpenAI lane only)
-- Environment variables (programmatic / skill activation):
-  - `JUDGE_PANEL_API_FALLBACK_APPROVED=1`
-  - `JUDGE_PANEL_API_FALLBACK_APPROVED_GEMINI=1`
-  - `JUDGE_PANEL_API_FALLBACK_APPROVED_OPENAI=1`
-
-When approved, the relevant API key must also be set
-(`GEMINI_API_KEY` / `GOOGLE_API_KEY` / `OPENAI_API_KEY`); otherwise the
-juror returns `flags=[API_FALLBACK_NO_KEY]`. **API fallback bills the
-user's pay-per-token API account, not the flat-fee Pro subscription** —
-this is why approval is explicit and per-lane.
-
-### Models used (pinned, read from `$CO_DIALECTIC_ENV` — default: `~/.co-dialectic/.env`)
-
-| Stage | Model | Family | Role | Notes |
-|---|---|---|---|---|
-| Small-fish | `Gemini 3.5 Flash (Low)` | Google | Panel juror 1 | Antigravity OAuth / Ultra |
-| Small-fish | `gpt-5.4` | OpenAI | Panel juror 2 | See OAuth-tier caveat below |
-| Tiebreaker (default) | `Gemini 3.1 Pro (High)` | Google | Final verdict | Cross-tier vs. Flash |
-| Tiebreaker (alt) | `gpt-5.4` | OpenAI | Final verdict | Pass via `--tiebreaker gpt-5.4` |
-
-**OAuth-tier caveat (the small/big cascade collapses on the OpenAI lane).**
-ChatGPT-account-auth Codex rejects `gpt-5.4-nano` and other API-only
-nano/mini-tier models with: `"The 'gpt-5.4-nano' model is not supported
-when using Codex with a ChatGPT account."` So the small-fish OpenAI juror
-defaults to `gpt-5.4` (the cheapest ChatGPT-Plus-permitted tier). On the
-OpenAI lane, small=big in tier — but the cross-FAMILY cascade still holds
-(Gemini Flash vs. GPT-5.4 are different training distributions).
-The default tiebreaker is therefore `Gemini 3.1 Pro (High)` — crossing
-the tier boundary inside Google AND remaining cross-family vs. both small
-judges and the Claude author.
-
-**Override the small-OpenAI model** via `JUDGE_PANEL_OPENAI_OAUTH_MODEL`
-(in `$CO_DIALECTIC_ENV` or shell env). When OpenAI ships a ChatGPT-permitted
-mini/nano tier, set the pin and the small-OpenAI cost drops automatically.
-
-**Cross-family guarantee:** the two small judges are from different
-families (Google + OpenAI). The tiebreaker is cross-family vs. author
-(Claude) AND cross-family vs. whichever small judge triggered escalation.
-No two judges in the cascade share a training distribution with the author.
+The capability detector resolves the Google models. Codex uses its account's
+configured model unless `JUDGE_PANEL_OPENAI_OAUTH_MODEL` sets a pin.
+`OPENAI_BIG_JUDGE_MODEL` can pin the Codex tiebreaker in `$CO_DIALECTIC_ENV`.
 
 ## Confidence + agreement rules
 
@@ -364,6 +284,8 @@ verdict without prompting the main LLM again.
   "version": "3.4.0",
   "rubric": "hallucination",
   "cascade": {
+    "run_id": "<UUID>",
+    "panel_source": "agy-codex-fallback",
     "stage_1_small_fish": [
       {
         "model": "Gemini 3.5 Flash (Low)",
@@ -410,9 +332,12 @@ verdict without prompting the main LLM again.
 }
 ```
 
-When escalation fires, `stage_2_tiebreaker` is populated and
-`final_verdict` comes from the tiebreaker, weighted by whichever small
-judge agreed with it.
+`cascade.panel_source` is `openrouter-default` or `agy-codex-fallback`.
+When escalation fires, `stage_2_tiebreaker` is populated and the runner
+reports `cascade.tiebreaker_tier` as `openrouter-free`, `openrouter-paid`,
+`agy-codex-fallback`, or `explicit-override`. A decisive tiebreaker sets
+the verdict and its confidence is averaged with the confidence of the
+aligned small-fish verdicts. An unsuccessful escalation returns `error`.
 
 ### Artifact record (plugin v5.2.0)
 
@@ -429,7 +354,7 @@ A consumer that independently hashes the artifact can detect a receipt whose dig
 Consumer policy (head SHA versus artifact digest binding) is outside this producer
 contract. Read the verdict and cross-family health separately. **No string redaction is applied to emitted output.** A generic redactor was attempted four times and pulled, because a cross-family jury found a distinct defect in every round: line-suppression destroyed 3 of 5 real juror flags; an unanchored pattern turned `rules/x/handler.ts` into `ruleshandler.ts`; boundary-anchoring mangled `</div>` and `GET /api/users` while still leaking paths after `:`; and literal `$USER` replacement corrupted the contract itself, altering `artifact.sha256` and rewriting `final_verdict`. Post-hoc surgery on arbitrary strings cannot distinguish a path from prose, HTML, a URL, a hex digest or a sibling username.
 
-Privacy is handled **structurally**, only where a path is known rather than guessed: the artifact `path` field carries a basename, and a `--artifact-file` read error reports a basename plus an error code instead of echoing the OS message (which embeds the full absolute path). Everything else — juror prose, flags, model names, URLs — is emitted verbatim. **A judge's prose could therefore contain an absolute path it chose to quote**; a general emission-privacy contract is tracked separately rather than claimed here. Prompts and digest inputs are unchanged.
+Privacy is handled **structurally**, only where a path is known rather than guessed: the artifact `path` field carries a basename, and `--artifact-file` read errors and quality-log write errors report a basename plus an error code instead of echoing the OS message (which embeds the full absolute path). Everything else — juror prose, flags, model names, URLs — is emitted verbatim. **A judge's prose could therefore contain an absolute path it chose to quote**; a general emission-privacy contract is tracked separately rather than claimed here. Prompts and digest inputs are unchanged.
 
 ### Cross-family health contract
 
@@ -452,7 +377,7 @@ The output includes a top-level `cross_family` object:
 `distinct_families_returned` counts distinct families that returned a real
 `pass`, `fail`, or `uncertain` verdict across every juror that ran
 (small-fish plus tiebreaker when fired). `down_lanes` lists every juror lane
-that errored, timed out, or returned empty/no-JSON output. `degraded` is true
+that errored, timed out, or returned empty/no-JSON output, including failed tiebreaker attempts and OpenRouter discovery failures that led to fallback. `degraded` is true
 when fewer than two distinct families returned a real verdict.
 
 **Consumer contract:** gates MUST read `cross_family.degraded` as the
@@ -507,11 +432,12 @@ bun run plugins/co-dialectic/skills/jury/scripts/jury_panel.ts \
 error fires.
 
 **Failure modes:**
-- Any judge call times out (> 30s) → mark that judge as `timeout`, proceed
-  with remaining judges; if fewer than 2 small-fish returned, force escalate
-- Rubric returns non-JSON from a judge → retry once; if second attempt
-  also non-JSON, mark that judge as `parse_error` and force escalate
-- All judges fail → return `final_verdict: "error"` with stderr log
+- A judge that exceeds the configured call timeout (120 seconds by default)
+  returns `timeout`.
+- A non-JSON or invalid verdict counts as a lane failure. A failed default
+  OpenRouter small juror triggers CLI panel fallback. An insufficient CLI
+  panel triggers escalation.
+- A cascade without a usable verdict returns `final_verdict: "error"`.
 
 ## Cost discipline (P13 + Ground Zero 3D)
 
