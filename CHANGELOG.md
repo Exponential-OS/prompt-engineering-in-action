@@ -1431,3 +1431,9 @@ Pre-3.0 history lives in git tags and commit log. `git log --oneline --tags` for
 - **Root cause of "OpenRouter 400/429/403, then codex login failure":** under strict ZDR the free pool is one usable chat family (`z-ai/glm-5.3:free`) plus `scaledown/toolcall*:free`, which are constrained-decoding models that only return tool choices and always HTTP 400 on a chat prompt. The panel counted scaledown as the second family, every run failed that lane, and the whole panel fell back to agy + codex, which is dead without `codex login`. The 403 on the paid tiebreaker is a per-key spend limit of $0 (account setting, not code).
 - **Fix:** `isChatJudgeCapable` excludes toolcall/no-`max_tokens` models from free and paid judge pools. When only one usable OpenRouter family exists (or one lane fails), the panel pairs the surviving OpenRouter lane with agy (Google) as `panel_source: "openrouter-agy-hybrid"` and never touches codex. agy + codex remains the fallback only when OpenRouter yields nothing.
 - Tests: 107 pass (was 105), fixtures no longer use toolcall models as chat judges.
+
+---
+
+## [5.4.2] - 2026-12-20 - retry the free lane on an upstream 429/503 (XOS-521 follow-up)
+
+- `z-ai/glm-5.3:free` intermittently returns 429 "temporarily rate-limited upstream" (provider shared pool overloaded, not the key's 50/day quota), which dropped the panel back onto the dead codex lane. OpenRouter calls now retry twice (2s, 4s backoff) on a 429 before the lane is reported down.

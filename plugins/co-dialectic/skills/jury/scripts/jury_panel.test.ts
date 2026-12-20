@@ -1,3 +1,4 @@
+process.env.JURY_OPENROUTER_RETRY_DELAY_MS = "1"; // keep 429-retry tests fast
 import { describe, expect, test, spyOn } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, writeFileSync, readFileSync, rmSync, renameSync } from "node:fs";
 import { tmpdir } from "node:os";

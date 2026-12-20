@@ -490,7 +490,16 @@ async function openRouterJson(
   try {
     return await Promise.race([
       (async () => {
-        const response = await fetcher(url, { ...init, signal: controller.signal });
+        // A 429 on an inference POST from a free model is usually the upstream provider's shared pool being
+        // briefly overloaded ("temporarily rate-limited upstream"), not this key's quota.
+        // Retry twice with a short backoff before reporting the lane down; the overall
+        // deadline above still bounds the total wait.
+        const retryDelayMs = Number(process.env.JURY_OPENROUTER_RETRY_DELAY_MS ?? 2000);
+        let response = await fetcher(url, { ...init, signal: controller.signal });
+        for (let attempt = 1; attempt <= 2 && init.method === "POST" && response.status === 429; attempt++) {
+          await new Promise((resolve) => setTimeout(resolve, retryDelayMs * attempt));
+          response = await fetcher(url, { ...init, signal: controller.signal });
+        }
         if (!response.ok) throw new Error(`OpenRouter HTTP ${response.status}; check credentials, quota and model availability.`);
         return await response.json();
       })(),
