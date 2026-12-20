@@ -88,7 +88,7 @@ export interface CrossFamilyHealth {
   stale_overrides_ignored?: string[];
 }
 
-export type PanelSource = "openrouter-default" | "agy-codex-fallback";
+export type PanelSource = "openrouter-default" | "openrouter-agy-hybrid" | "agy-codex-fallback";
 export type TiebreakerTier =
   | "openrouter-free"
   | "openrouter-paid"
@@ -235,6 +235,18 @@ export interface OpenRouterCandidate {
   family?: unknown;
   author?: unknown;
   pricing?: Record<string, unknown>;
+  supported_parameters?: unknown;
+}
+
+/** A judge must be able to write free text. Constrained-decoding models such as
+ * scaledown/toolcall*:free only return tool choices (HTTP 400 "requires a non-empty
+ * 'tools' array" on a chat prompt) and advertise no `max_tokens` parameter, so they
+ * can never produce a verdict. Excluding them is what lets the panel see that the
+ * free strict-ZDR pool really holds one usable family, instead of two with a dead one. */
+export function isChatJudgeCapable(candidate: OpenRouterCandidate): boolean {
+  if (/toolcall/i.test(candidate.id)) return false;
+  const params = candidate.supported_parameters;
+  return !Array.isArray(params) || params.includes("max_tokens");
 }
 
 interface OpenRouterZdrEndpoint {
@@ -286,7 +298,7 @@ export interface OpenRouterDiscovery {
   reachable: boolean;
   byFamily: Record<string, OpenRouterCandidate[]>;
   paidByFamily?: Record<string, OpenRouterCandidate[]>;
-  excluded: { model: string; reason: "unknown_family" | "privacy_exclusion" }[];
+  excluded: { model: string; reason: "unknown_family" | "privacy_exclusion" | "not_chat_capable" }[];
   down_lane: CrossFamilyDownLane | null;
 }
 
@@ -299,6 +311,7 @@ export function groupPaidOpenRouterModels(
   const groups = new Map<string, OpenRouterCandidate[]>();
   for (const candidate of candidates) {
     if (isFreeOpenRouterModel(candidate)) continue;
+    if (!isChatJudgeCapable(candidate)) continue;
     const family = openRouterFamily(candidate);
     if (!family) continue;
     if (strictZdrProviderTags(candidate.id, endpoints).length === 0) continue;
@@ -417,6 +430,10 @@ export function groupFreeOpenRouterModels(
   const excluded: OpenRouterDiscovery["excluded"] = [];
   for (const candidate of candidates) {
     if (!isFreeOpenRouterModel(candidate)) continue;
+    if (!isChatJudgeCapable(candidate)) {
+      excluded.push({ model: candidate.id, reason: "not_chat_capable" });
+      continue;
+    }
     const family = openRouterFamily(candidate);
     if (!family) {
       excluded.push({ model: candidate.id, reason: "unknown_family" });
@@ -435,7 +452,7 @@ export function groupFreeOpenRouterModels(
     down_lane: reachable ? null : {
       family: "openrouter", model: "",
       reason: `${privacy ? `privacy exclusion: ${privacy} candidate(s) have no confirmed ZDR endpoint without Safety Retention; ` : ""}` +
-        `only ${groups.size} eligible distinct families (need 2). Use the agy/codex fallback.`,
+        `only ${groups.size} eligible distinct families (need 2). Pair the OpenRouter lane with agy.`,
     },
   };
 }
@@ -1620,6 +1637,10 @@ export function createSmallPanelRunner(
     if (key) {
       const discovery = await discoverOpenRouter(discover);
       const picks = discovery.reachable ? pickSmallPanelCandidates(discovery.byFamily) : null;
+      // Lanes that already returned a real verdict from a non-Google family. A hybrid panel
+      // pairs one of these with agy (Google), so a missing `codex login` or a single
+      // rate-limited free model no longer drops the whole panel onto a dead Codex lane.
+      let survivors: JurorResult[] = [];
       if (picks) {
         const jurors = await Promise.all(picks.map((pick) =>
           invokeJuror(() => openRouterFn(pick, prompt, { key }), openRouterFamily(pick) ?? "openrouter", pick.id),
@@ -1629,10 +1650,28 @@ export function createSmallPanelRunner(
           smallPanelMetaMap.set(jurors, { panelSource: "openrouter-default", downLanes });
           return jurors;
         }
+        survivors = jurors.filter(returnedRealVerdict);
       } else {
+        const only = Object.values(discovery.byFamily).flat();
         downLanes.push(discovery.down_lane ?? {
           family: "openrouter", model: "", reason: "OpenRouter returned fewer than 2 distinct families",
         });
+        const lone = only.length > 0 ? pickSmallPanelCandidates({ one: only, two: only }) : null;
+        if (lone) {
+          const juror = await invokeJuror(() => openRouterFn(lone[0], prompt, { key }),
+            openRouterFamily(lone[0]) ?? "openrouter", lone[0].id);
+          if (returnedRealVerdict(juror)) survivors = [juror];
+          else downLanes.push(jurorDownLane(juror));
+        }
+      }
+      if (survivors.length > 0) {
+        const googleFn = deps?.runGoogleFn ?? runGoogleJudge;
+        const google = await invokeJuror(() => googleFn(prompt, "cheapest"), "google", "");
+        if (returnedRealVerdict(google) && survivors[0]!.family !== "google") {
+          const hybrid = [survivors[0]!, google];
+          smallPanelMetaMap.set(hybrid, { panelSource: "openrouter-agy-hybrid", downLanes });
+          return hybrid;
+        }
       }
     }
 
@@ -1932,7 +1971,7 @@ export async function runCascade(
     smallMeta?.panelSource ??
     (small.every((j) => j.family === "google" || j.family === "openai")
       ? "agy-codex-fallback"
-      : "openrouter-default");
+      : small.some((j) => j.family === "google") ? "openrouter-agy-hybrid" : "openrouter-default");
 
   const { agreement, confidenceTier, escalate } = aggregate(small);
 
