@@ -261,19 +261,19 @@ describe("OpenRouter discovery and policy boundary", () => {
   test("live model rows without policy fields are eligible when strict ZDR endpoints corroborate them", async () => {
     const discover = createOpenRouterDiscovery({ fetch: async (url) => {
       if (url === modelsUrl) return Response.json({ data: [
-        freeModel("scaledown/toolcall:free"), freeModel("z-ai/glm-5.3:free"), freeModel("nvidia/nemotron-3.5-lightning:free"),
+        freeModel("scaledown/chat:free"), freeModel("z-ai/glm-5.3:free"), freeModel("nvidia/nemotron-3.5-lightning:free"),
         { id: "qwen/paid", pricing: { prompt: "0.1", completion: "0.2" } },
       ], links: { next: null }, total_count: 4 });
       expect(url).toBe(endpointsUrl);
       return Response.json({ data: [
-        zdrEndpoint("scaledown/toolcall:free", "scaledown/us"),
+        zdrEndpoint("scaledown/chat:free", "scaledown/us"),
         zdrEndpoint("z-ai/glm-5.3:free", "decart/fp4"),
         zdrEndpoint("qwen/paid"),
       ] });
     } });
     const result = await discover();
     expect(result.reachable).toBe(true);
-    expect(result.byFamily.scaledown?.[0]?.id).toBe("scaledown/toolcall:free");
+    expect(result.byFamily.scaledown?.[0]?.id).toBe("scaledown/chat:free");
     expect(result.byFamily["z-ai"]?.[0]?.id).toBe("z-ai/glm-5.3:free");
     expect(result.excluded).toEqual([{ model: "nvidia/nemotron-3.5-lightning:free", reason: "privacy_exclusion" }]);
   });
@@ -1361,13 +1361,13 @@ globalThis.fetch = async (url) => {
   const u = String(url);
   if (u.includes("/models")) {
     return Response.json({ data: [
-      { id: "scaledown/toolcall-fast:free", pricing: { prompt: "0", completion: "0" } },
+      { id: "scaledown/chat-fast:free", pricing: { prompt: "0", completion: "0" } },
       { id: "z-ai/glm-5.3:free", pricing: { prompt: "0", completion: "0" } },
     ] });
   }
   if (u.includes("/endpoints/zdr")) {
     return Response.json({ data: [
-      { model_id: "scaledown/toolcall-fast:free", tag: "scaledown/us", safety_retention: false },
+      { model_id: "scaledown/chat-fast:free", tag: "scaledown/us", safety_retention: false },
       { model_id: "z-ai/glm-5.3:free", tag: "decart/fp4", safety_retention: false },
     ] });
   }
@@ -1522,8 +1522,10 @@ describe("XOS-521 jury review regressions", () => {
           qualityLogPath: join(dir, "quality.jsonl"), shadowCompareRate: 1,
           shadowSmall: async () => { calls.push("shadow"); return []; },
         });
-      expect(calls).toEqual(["google", "openai"]);
-      expect(res.cascade.panel_source).toBe("agy-codex-fallback");
+      // A surviving OpenRouter lane is paired with agy (never the codex lane); a discovery
+      // failure leaves no survivor, so it still falls back to agy + codex.
+      expect(calls).toEqual(failure === "juror" ? ["google"] : ["google", "openai"]);
+      expect(res.cascade.panel_source).toBe(failure === "juror" ? "openrouter-agy-hybrid" : "agy-codex-fallback");
       expect(res.cross_family.down_lanes).toMatchObject(failure === "juror" ?
         [{ family: "one", model: "one/m" }] : [{ family: "openrouter" }]);
       expect(serializeOutput(res)).not.toContain("private detail");
@@ -1673,5 +1675,30 @@ describe("XOS-521 jury review regressions", () => {
       stderr.mockRestore();
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("XOS-521 follow-up: unusable free lanes do not sink the panel", () => {
+  test("constrained-decoding toolcall models are excluded and leave one usable family", () => {
+    const toolOnly = { ...freeModel("scaledown/toolcall-fast:free"), supported_parameters: ["tools", "tool_choice"] };
+    const r = groupFreeOpenRouterModels([toolOnly, freeModel("scaledown/toolcall:free"), freeModel("z-ai/glm-5.3:free")],
+      [zdrEndpoint("scaledown/toolcall-fast:free"), zdrEndpoint("scaledown/toolcall:free"), zdrEndpoint("z-ai/glm-5.3:free")]);
+    expect(r.reachable).toBe(false);
+    expect(Object.keys(r.byFamily)).toEqual(["z-ai"]);
+    expect(r.excluded.map((e) => e.reason)).toEqual(["not_chat_capable", "not_chat_capable"]);
+  });
+
+  test("one usable free family is paired with agy; codex is never called", async () => {
+    const calls: string[] = [];
+    const runner = createSmallPanelRunner({
+      key: "configured",
+      discover: async () => groupFreeOpenRouterModels([freeModel("z-ai/glm-5.3:free")], [zdrEndpoint("z-ai/glm-5.3:free")]),
+      runOpenRouterFn: async (model) => juror("z-ai", typeof model === "string" ? model : model.id, "pass"),
+      runGoogleFn: async () => { calls.push("google"); return juror("google", "g", "pass"); },
+      runCodexFn: async () => { calls.push("openai"); return juror("openai", "o", "pass"); },
+    });
+    const small = await runner("review");
+    expect(small.map((j) => j.family)).toEqual(["z-ai", "google"]);
+    expect(calls).toEqual(["google"]);
   });
 });
