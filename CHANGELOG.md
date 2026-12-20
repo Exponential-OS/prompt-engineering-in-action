@@ -1437,3 +1437,12 @@ Pre-3.0 history lives in git tags and commit log. `git log --oneline --tags` for
 ## [5.4.2] - 2026-12-20 - retry the free lane on an upstream 429/503 (XOS-521 follow-up)
 
 - `z-ai/glm-5.3:free` intermittently returns 429 "temporarily rate-limited upstream" (provider shared pool overloaded, not the key's 50/day quota), which dropped the panel back onto the dead codex lane. OpenRouter calls now retry twice (2s, 4s backoff) on a 429 before the lane is reported down.
+
+---
+
+## [5.4.3] - 2026-12-20 - a known-down local lane is skipped and named, not spawned (XOS-521 follow-up)
+
+- **Finding:** routing already tries OpenRouter first (free strict-ZDR, then paid OpenRouter) and only then agy/codex. The tiebreaker still ended with no verdict because, under strict ZDR, the free pool holds ONE chat family (z-ai). Stage 1 pairs it with agy (google), so a tiebreaker needs a third family: paid OpenRouter (403 on a $0-limit account) or codex (not logged in).
+- **Change:** the tiebreaker consults the capability detector and skips a CLI lane already known to be down, flagging `CLI_LANE_SKIPPED:<family>` and recording a down-lane reason, instead of spawning it to rediscover the failure. The no-verdict error now names the skipped lanes and the families already used in stage 1.
+- **Not changed:** strict ZDR is not relaxed. A third eligible family needs `codex login`, OpenRouter credit, or an explicit ZDR decision by the operator.
+- Tests: 108 pass (was 107).

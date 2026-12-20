@@ -1572,6 +1572,9 @@ export interface OpenRouterPanelDeps {
     override?: string,
   ) => Promise<JurorResult>;
   runCodexFn?: (model: string, prompt: string) => Promise<JurorResult>;
+  /** Liveness of a local OAuth CLI lane. Defaults to the capability detector, but only for a
+   * lane whose run function is NOT injected, so injected test doubles are never second-guessed. */
+  cliReachable?: (family: "google" | "openai") => Promise<{ reachable: boolean; reason?: string }>;
 }
 
 interface SmallPanelMeta {
@@ -1711,6 +1714,18 @@ export function createTiebreakerRunner(
   const googleFn = deps.runGoogleFn ?? runGoogleJudge;
   const codexFn = deps.runCodexFn ?? runCodex;
   const openRouterFn = deps.runOpenRouterFn ?? runOpenRouter;
+  const cliReachable = deps.cliReachable ?? (async (family: "google" | "openai") => {
+    if (family === "google" ? deps.runGoogleFn : deps.runCodexFn) return { reachable: true };
+    try {
+      const lane = (await detectCapabilities()).lanes.find((candidate) => candidate.family === family);
+      if (!lane) return { reachable: true }; // unknown lane: let it run and report its own error
+      return lane.reachable
+        ? { reachable: true }
+        : { reachable: false, reason: lane.error?.message?.split("\n").pop()?.trim() || "unreachable" };
+    } catch {
+      return { reachable: true }; // detector failure must never remove a lane
+    }
+  });
 
   return async (prompt, tiebreakerModel, context) => {
     const key = deps.key ?? resolveOpenRouterKey(deps.env, deps.fileEnv);
@@ -1782,8 +1797,19 @@ export function createTiebreakerRunner(
       { family: "google", model: "", run: () => googleFn(prompt, "mostCapable") },
       { family: "openai", model: BIG_OPENAI, run: () => codexFn(BIG_OPENAI, prompt) },
     ];
+    const skippedLanes: string[] = [];
     for (const lane of cliLanes) {
       if (excludeFamilies.includes(lane.family)) continue;
+      // A lane the capability detector already knows is down (e.g. codex "Not logged in") is
+      // skipped, not spawned: spawning only re-learns the same failure, slowly, and buries the
+      // real cause under that lane's CLI error text.
+      const status = await cliReachable(lane.family);
+      if (!status.reachable) {
+        skippedLanes.push(`${lane.family}: ${status.reason}`);
+        downLanes.push({ family: lane.family, model: lane.model, reason: `skipped, lane is down: ${status.reason}` });
+        flags.push(`CLI_LANE_SKIPPED:${lane.family}`);
+        continue;
+      }
       const juror = await invokeJuror(lane.run, lane.family, lane.model);
       if (returnedRealVerdict(juror)) return finish(juror, "agy-codex-fallback", flags);
       if (lastFailure) {
@@ -1793,7 +1819,9 @@ export function createTiebreakerRunner(
       lastFailure = juror;
     }
     const unavailable = lastFailure ?? newJurorError("", "", ["TIEBREAKER_NO_DISTINCT_FAMILY"],
-      "No family-distinct tiebreaker available; configure an eligible OpenRouter lane or select an explicit override.");
+      "No family-distinct tiebreaker available; configure an eligible OpenRouter lane or select an explicit override." +
+      (skippedLanes.length ? ` Local OAuth lanes skipped as down: ${skippedLanes.join("; ")}.` : "") +
+      (excludeFamilies.length ? ` Families already judged in stage 1: ${excludeFamilies.join(", ")}.` : ""));
     return finish(unavailable, "agy-codex-fallback", flags);
   };
 }
