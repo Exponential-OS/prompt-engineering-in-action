@@ -207,10 +207,14 @@ of these routers publishes a machine-readable ZDR catalog. Models are discovered
 live from `<base>/models`; `JURY_<ID>_MODELS` overrides discovery. No model IDs
 are pinned in code.
 
-### Fix-and-rejudge (`--auto-fix`, 5.5.0)
+### Fix-and-rejudge (ON by default, 5.5.0)
 
-`bun run jury_panel.ts --rubric <slug> --artifact-file draft.md --auto-fix [--max-fix-rounds N] [--revised-out revised.md]`
-(or `JURY_AUTOFIX=1`, `JURY_AUTOFIX_MAX_ROUNDS`). Off by default, so existing gates never mutate anything.
+`bun run jury_panel.ts --rubric <slug> --artifact-file draft.md [--no-auto-fix] [--max-fix-rounds N] [--revised-out revised.md]`
+
+On by default. Opt out with `--no-auto-fix` or `JURY_AUTOFIX=0` (last CLI flag wins over env). Opt out whenever the
+verdict must describe the artifact exactly as submitted, e.g. a gate: `final_verdict` under auto-fix describes the
+REVISED draft; the verdict on the original is `fix_loop.original_verdict`. `hooks/task-completed-judge-gate.ts`
+passes `--no-auto-fix` for this reason.
 
 When the panel fails a draft, judges are asked for `required_fixes`, each tagged `changes_meaning: true|false`.
 The loop applies the fixes tagged `false`, then re-judges, for at most N fix rounds (default 2, max 5; N+1

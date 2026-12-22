@@ -5,7 +5,8 @@ import { join } from "node:path";
 import {
   classifyFixes, runFixLoop, parseRequiredFixes, extractRevised, buildFixerPrompt, sha256, type RequiredFix,
 } from "./autofix.ts";
-import { buildPrompt, parseVerdict, runCascade, defaultFixer, type JurorResult } from "./jury_panel.ts";
+import { buildPrompt, parseVerdict, runCascade, defaultFixer, resolveAutoFix, type JurorResult } from "./jury_panel.ts";
+import { readFileSync } from "node:fs";
 
 const juror = (verdict: JurorResult["verdict"], fixes?: RequiredFix[], family = "openai"): JurorResult => ({
   model: "m", family, verdict, confidence: 90, flags: [], tokens_in: 1, tokens_out: 1, latency_ms: 1,
@@ -211,5 +212,30 @@ describe("default fixer", () => {
     });
     expect(revised).toBe("fixed body");
     expect(calls).toEqual(["a", "b"]);
+  });
+});
+
+describe("auto-fix is ON by default", () => {
+  test("default on; JURY_AUTOFIX=0 or --no-auto-fix opts out; last flag wins", () => {
+    expect(resolveAutoFix({}, [])).toBe(true);
+    expect(resolveAutoFix({ JURY_AUTOFIX: "1" }, [])).toBe(true);
+    expect(resolveAutoFix({ JURY_AUTOFIX: "0" }, [])).toBe(false);
+    expect(resolveAutoFix({}, ["--no-auto-fix"])).toBe(false);
+    expect(resolveAutoFix({ JURY_AUTOFIX: "0" }, ["--auto-fix"])).toBe(true);
+    expect(resolveAutoFix({}, ["--no-auto-fix", "--auto-fix"])).toBe(true);
+    expect(resolveAutoFix({}, ["--auto-fix", "--no-auto-fix"])).toBe(false);
+  });
+  test("report keeps the verdict on the draft as submitted", async () => {
+    const out = await runFixLoop("a realistic length draft ".repeat(10), {
+      maxRounds: 2,
+      judge: async (t) => t.endsWith("x") ? cascade("pass") : cascade("fail", [safe("f")]),
+      fixer: async (t) => t + "x",
+    });
+    expect(out.report.original_verdict).toBe("fail");
+    expect(out.result.final_verdict).toBe("pass");
+  });
+  test("the judge gate opts out, so it still judges the artifact as submitted", () => {
+    const gate = readFileSync(join(import.meta.dir, "../../../hooks/task-completed-judge-gate.ts"), "utf-8");
+    expect(gate).toContain('"--no-auto-fix"');
   });
 });

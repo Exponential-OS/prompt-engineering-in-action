@@ -94,7 +94,7 @@ async function main(): Promise<number> {
   }
 
   const proc = Bun.spawn(
-    ["bun", "run", harness, "--rubric", RUBRIC, "--artifact", artifact, "--silent"],
+    ["bun", "run", harness, "--rubric", RUBRIC, "--artifact", artifact, "--silent", "--no-auto-fix"],
     { stdout: "pipe", stderr: "pipe" },
   );
   const timeoutMs = 90_000;

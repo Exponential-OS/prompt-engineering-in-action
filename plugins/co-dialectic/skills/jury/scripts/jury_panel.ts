@@ -2484,12 +2484,13 @@ function printUsageError(msg: string): never {
       "                                  [--rubric-text <text>] [--tiebreaker <model>]\n" +
       "                                  [--persona <name(s)>]\n" +
       "                                  [--silent]\n" +
-      "                                  [--auto-fix] [--max-fix-rounds <1-5>] [--revised-out <path>]\n" +
+      "                                  [--no-auto-fix] [--max-fix-rounds <1-5>] [--revised-out <path>]\n" +
       "\n" +
-      "  --auto-fix       Fix-and-rejudge: apply the judges' NON-meaning-changing required fixes\n" +
-      "                   and re-run the jury (default 2 rounds, --max-fix-rounds, 1-5). A fix that\n" +
-      "                   would change meaning/thesis/framing is NEVER applied: it is held for the\n" +
-      "                   owner and the CLI exits 4. Also enabled by JURY_AUTOFIX=1.\n" +
+      "  --no-auto-fix    Fix-and-rejudge is ON by default: the judges' NON-meaning-changing required\n" +
+      "                   fixes are applied and the jury re-runs (default 2 rounds, --max-fix-rounds,\n" +
+      "                   1-5). A fix that would change meaning/thesis/framing is NEVER applied: it is\n" +
+      "                   held for the owner and the CLI exits 4. This flag (or JURY_AUTOFIX=0) opts\n" +
+      "                   out: judge the artifact exactly as submitted. Use it for gates.\n" +
       "  --revised-out    Write the final revised draft here (never overwrites --artifact-file).\n" +
       "  --persona        Inject a persona lens into every judge prompt.\n" +
       "                   E.g.: --persona \"Steve Jobs + Jony Ive\"\n" +
@@ -2504,6 +2505,16 @@ function printUsageError(msg: string): never {
   process.exit(2);
 }
 
+/** Auto-fix is ON by default. Opt out with `--no-auto-fix` or JURY_AUTOFIX=0; the last CLI flag wins over env. */
+export function resolveAutoFix(env: Record<string, string | undefined>, argv: readonly string[]): boolean {
+  let on = env["JURY_AUTOFIX"] !== "0";
+  for (const a of argv) {
+    if (a === "--auto-fix") on = true;
+    else if (a === "--no-auto-fix") on = false;
+  }
+  return on;
+}
+
 function parseArgs(argv: string[]): ParsedArgs {
   const args: ParsedArgs = {
     rubric: "",
@@ -2514,7 +2525,7 @@ function parseArgs(argv: string[]): ParsedArgs {
     // Seed from env first; CLI flag (parsed below) wins over it.
     persona: process.env["JUDGE_PANEL_PERSONAS"] ?? null,
     silent: false,
-    autoFix: process.env["JURY_AUTOFIX"] === "1",
+    autoFix: resolveAutoFix(process.env, argv),
     maxFixRounds: Number(process.env["JURY_AUTOFIX_MAX_ROUNDS"] ?? 2) || 2,
     revisedOut: null,
   };
@@ -2543,9 +2554,8 @@ function parseArgs(argv: string[]): ParsedArgs {
       args.artifactFile = needsValue("--artifact-file");
     } else if (a === "--tiebreaker") {
       args.tiebreaker = needsValue("--tiebreaker");
-    } else if (a === "--auto-fix") {
-      args.autoFix = true;
-      i += 1;
+    } else if (a === "--auto-fix" || a === "--no-auto-fix") {
+      i += 1; // resolved by resolveAutoFix (default ON; last flag wins)
     } else if (a === "--max-fix-rounds") {
       const n = Number(needsValue("--max-fix-rounds"));
       if (!Number.isInteger(n) || n < 1 || n > 5) printUsageError("--max-fix-rounds must be an integer 1-5");
@@ -2619,10 +2629,15 @@ async function main(): Promise<number> {
   let shadowPromise: Promise<void> | undefined;
   try {
     if (args.autoFix) {
+      let shadowRounds = 0;
       const loop = await runFixLoop(artifact, {
         maxRounds: args.maxFixRounds,
+        // Shadow comparison samples the draft as submitted (round 1) only; re-judges skip it.
         judge: (text) => runCascade(args.rubric, text, args.rubricText, args.tiebreaker, args.persona,
-          args.artifactFile, undefined, { requestFixes: true, shadowCompareRate: 0 }),
+          args.artifactFile, undefined,
+          shadowRounds++ === 0
+            ? { requestFixes: true, onShadowPromise: (p) => { shadowPromise = p; } }
+            : { requestFixes: true, shadowCompareRate: 0 }),
         fixer: (text, fixes) => defaultFixer(text, fixes),
       });
       result = { ...loop.result, fix_loop: loop.report };

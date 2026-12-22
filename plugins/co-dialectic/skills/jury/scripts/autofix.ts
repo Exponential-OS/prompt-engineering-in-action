@@ -49,6 +49,8 @@ export interface FixLoopReport {
   enabled: true;
   max_rounds: number;
   status: FixLoopStatus;
+  /** Verdict on the draft EXACTLY as submitted (round 1). final_verdict describes revised_artifact. */
+  original_verdict: string;
   rounds: RoundRecord[];
   /** Flags the plugin refused to apply. Never empty when status is held_for_owner. */
   held_for_owner: HeldFlag[];
@@ -170,7 +172,7 @@ export async function runFixLoop<R extends CascadeLike>(
   const finish = (result: R, status: FixLoopStatus, stopped_reason: string) => ({
     result,
     report: {
-      enabled: true as const, max_rounds: maxRounds, status, rounds, held_for_owner: held,
+      enabled: true as const, max_rounds: maxRounds, status, original_verdict: rounds[0]?.verdict ?? "error", rounds, held_for_owner: held,
       original_artifact_sha256: originalSha, final_artifact_sha256: sha256(current),
       revised_artifact: current, stopped_reason,
     },
