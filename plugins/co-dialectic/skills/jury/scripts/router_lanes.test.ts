@@ -54,6 +54,21 @@ describe("enabledRouters", () => {
   });
 });
 
+describe("router request body", () => {
+  test("sends max_tokens (default 4096, JURY_ROUTER_MAX_TOKENS overrides)", async () => {
+    const bodies: Record<string, unknown>[] = [];
+    const fetcher = async (_u: string, init: RequestInit): Promise<Response> => {
+      bodies.push(JSON.parse(String(init.body)));
+      return Response.json({ choices: [{ message: { content: verdictJson } }] });
+    };
+    for (const extra of [{}, { JURY_ROUTER_MAX_TOKENS: "1234" }]) {
+      await collectRouterJurors("p", 1, [], [], {
+        env: { ...allOn, ...extra, JURY_ROUTER_ORDER: "cloudflare", JURY_CLOUDFLARE_MODELS: "@cf/qwen/qwen-a" }, fileEnv: {}, fetch: fetcher });
+    }
+    expect(bodies.map((b) => b.max_tokens)).toEqual([4096, 1234]);
+  });
+});
+
 describe("collectRouterJurors", () => {
   test("cascades past a dead router and skips excluded families", async () => {
     const { fetcher } = fakeFetch({

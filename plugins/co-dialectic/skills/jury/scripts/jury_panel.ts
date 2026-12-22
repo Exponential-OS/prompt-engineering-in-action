@@ -801,7 +801,10 @@ export async function runRouterModel(
     const body = await routerJson(`${router.base}/chat/completions`, {
       method: "POST",
       headers: { Authorization: `Bearer ${router.key}`, "Content-Type": "application/json" },
-      body: JSON.stringify({ model: model.id, messages: [{ role: "user", content: prompt }], stream: false }),
+      // Reasoning models (GLM, gpt-oss) spend tokens thinking; without a cap some routers default low and
+      // return empty content. Verified live on Cloudflare 2026-12-22: GLM-5.3 empty at 200, fine at 1500.
+      body: JSON.stringify({ model: model.id, messages: [{ role: "user", content: prompt }], stream: false,
+        max_tokens: Number(routerSetting("JURY_ROUTER_MAX_TOKENS", deps)) || 4096 }),
     }, deps.fetch ?? openRouterFetch, label) as { choices?: { message?: { content?: unknown } }[];
       usage?: { prompt_tokens?: unknown; completion_tokens?: unknown }; error?: unknown } | null;
     const raw = body?.choices?.[0]?.message?.content;
