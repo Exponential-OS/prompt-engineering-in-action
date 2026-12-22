@@ -88,10 +88,11 @@ export interface CrossFamilyHealth {
   stale_overrides_ignored?: string[];
 }
 
-export type PanelSource = "openrouter-default" | "openrouter-agy-hybrid" | "agy-codex-fallback";
+export type PanelSource = "openrouter-default" | "openrouter-agy-hybrid" | "router-cascade" | "agy-codex-fallback";
 export type TiebreakerTier =
   | "openrouter-free"
   | "openrouter-paid"
+  | "router-cascade"
   | "agy-codex-fallback"
   | "explicit-override";
 
@@ -659,6 +660,187 @@ export async function runOpenRouter(
         ? error.message : "OpenRouter request failed; check connectivity and credentials.",
       Date.now() - start, "", 0, 0, timedOut ? "timeout" : "error");
   }
+}
+
+// ─── OpenAI-compatible router lanes (Cloudflare, Groq, Cerebras, Nebius) ─────
+//
+// OpenRouter's free strict-ZDR pool is one model (a single family), so a two-family free panel
+// rarely forms and the jury falls to agy/codex. These lanes add more families at $0-ish cost.
+// Unlike OpenRouter, none of these publishes a machine-readable ZDR catalog, so strict-ZDR is an
+// EXPLICIT ATTESTATION: a lane runs only when its key is set AND `JURY_<ID>_ZDR=1` records that
+// the account really has the no-retention setting/contract. No attestation, no lane, no prompt
+// leaves the machine. Models are discovered live from `<base>/models` (or listed by the operator
+// in `JURY_<ID>_MODELS`), never pinned here, so a model release cannot strand the lane (XOS-456).
+
+export interface RouterSpec {
+  id: string;
+  keyEnv: string;
+  /** Returns the OpenAI-compatible base URL, or undefined when a required setting is missing. */
+  baseUrl: (env: Record<string, string | undefined>) => string | undefined;
+}
+
+export const ROUTER_SPECS: readonly RouterSpec[] = [
+  { id: "cloudflare", keyEnv: "CLOUDFLARE_API_TOKEN",
+    baseUrl: (env) => env.CLOUDFLARE_ACCOUNT_ID?.trim()
+      ? `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(env.CLOUDFLARE_ACCOUNT_ID.trim())}/ai/v1` : undefined },
+  { id: "groq", keyEnv: "GROQ_API_KEY", baseUrl: () => "https://api.groq.com/openai/v1" },
+  { id: "cerebras", keyEnv: "CEREBRAS_API_KEY", baseUrl: () => "https://api.cerebras.ai/v1" },
+  { id: "nebius", keyEnv: "NEBIUS_API_KEY", baseUrl: () => "https://api.tokenfactory.nebius.com/v1" },
+];
+
+/** Family names match OpenRouter's author prefixes so stage-1 `excludeFamilies` works across lanes. */
+const ROUTER_FAMILY_PATTERNS: readonly [RegExp, string][] = [
+  [/gpt-oss/, "openai"], [/glm|zai-org/, "z-ai"], [/qwen|qwq/, "qwen"], [/llama/, "meta-llama"],
+  [/deepseek/, "deepseek"], [/kimi|moonshot/, "moonshotai"], [/mistral|mixtral|codestral/, "mistralai"],
+  [/gemma/, "google"], [/minimax/, "minimax"], [/nemotron/, "nvidia"],
+];
+const ROUTER_NON_CHAT = /embed|whisper|guard|safeguard|moderation|tts|speech|orpheus|image|flux|rerank|diffusion|vision-?only|ocr/;
+
+export function routerFamily(modelId: string): string | null {
+  const id = modelId.toLowerCase();
+  if (ROUTER_NON_CHAT.test(id)) return null;
+  return ROUTER_FAMILY_PATTERNS.find(([pattern]) => pattern.test(id))?.[1] ?? null;
+}
+
+export interface RouterModel { router: string; id: string; family: string }
+
+export interface RouterDeps {
+  env?: Record<string, string | undefined>;
+  fileEnv?: Record<string, string>;
+  fetch?: OpenRouterFetch;
+}
+
+function routerSetting(name: string, deps: RouterDeps): string | undefined {
+  const env = deps.env ?? process.env;
+  const direct = env[name]?.trim() || (deps.fileEnv ?? ENV_FILE)[name]?.trim();
+  if (direct) return direct;
+  const configured = env.CYBORG_WORKSPACE_ENV ?? "~/anand-career-os/.env";
+  const path = configured.startsWith("~/") ? join(homedir(), configured.slice(2)) : configured;
+  return loadEnv(path)[name]?.trim() || undefined;
+}
+
+/** Routers that are fully configured AND attested strict-ZDR, in cascade order. */
+export function enabledRouters(deps: RouterDeps = {}): { spec: RouterSpec; base: string; key: string }[] {
+  const order = (routerSetting("JURY_ROUTER_ORDER", deps) ?? ROUTER_SPECS.map((s) => s.id).join(","))
+    .split(",").map((s) => s.trim().toLowerCase()).filter(Boolean);
+  const lookup: Record<string, string | undefined> = {};
+  for (const name of ["CLOUDFLARE_ACCOUNT_ID"]) lookup[name] = routerSetting(name, deps);
+  const out: { spec: RouterSpec; base: string; key: string }[] = [];
+  for (const id of order) {
+    const spec = ROUTER_SPECS.find((s) => s.id === id);
+    if (!spec) continue;
+    const key = routerSetting(spec.keyEnv, deps);
+    const attested = routerSetting(`JURY_${id.toUpperCase()}_ZDR`, deps) === "1";
+    const base = spec.baseUrl(lookup);
+    if (key && attested && base) out.push({ spec, base, key });
+  }
+  return out;
+}
+
+async function routerJson(url: string, init: RequestInit, fetcher: OpenRouterFetch, label: string, timeoutMs = CALL_TIMEOUT_MS): Promise<unknown> {
+  if (timeoutMs <= 0) throw new DOMException(`timeout after ${CALL_TIMEOUT_S}s`, "TimeoutError");
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      (async () => {
+        let response = await fetcher(url, { ...init, signal: controller.signal });
+        if (init.method === "POST" && response.status === 429) {
+          await new Promise((resolve) => setTimeout(resolve, Number(process.env.JURY_OPENROUTER_RETRY_DELAY_MS ?? 2000)));
+          response = await fetcher(url, { ...init, signal: controller.signal });
+        }
+        // Never echo bodies: they can carry prompts or credentials.
+        if (!response.ok) throw new Error(`${label} HTTP ${response.status}; check credentials, quota and model availability.`);
+        return await response.json();
+      })(),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => { reject(new DOMException(`timeout after ${CALL_TIMEOUT_S}s`, "TimeoutError")); controller.abort(); }, timeoutMs);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** One model per distinct family for a router (operator list wins over live discovery). */
+export async function discoverRouterModels(
+  router: { spec: RouterSpec; base: string; key: string },
+  deps: RouterDeps = {},
+): Promise<RouterModel[]> {
+  const fetcher = deps.fetch ?? openRouterFetch;
+  const listed = routerSetting(`JURY_${router.spec.id.toUpperCase()}_MODELS`, deps);
+  const ids = listed
+    ? listed.split(",").map((s) => s.trim()).filter(Boolean)
+    : ((await routerJson(`${router.base}/models`, { headers: { Authorization: `Bearer ${router.key}` } }, fetcher, router.spec.id) as
+        { data?: { id?: unknown }[] } | null)?.data ?? []).flatMap((row) => typeof row.id === "string" ? [row.id] : []);
+  const byFamily = new Map<string, RouterModel>();
+  for (const id of ids) {
+    const family = routerFamily(id);
+    if (family && !byFamily.has(family)) byFamily.set(family, { router: router.spec.id, id, family });
+  }
+  return [...byFamily.values()];
+}
+
+export async function runRouterModel(
+  router: { spec: RouterSpec; base: string; key: string },
+  model: RouterModel,
+  prompt: string,
+  deps: RouterDeps = {},
+): Promise<JurorResult> {
+  const start = Date.now();
+  const label = router.spec.id;
+  try {
+    const body = await routerJson(`${router.base}/chat/completions`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${router.key}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ model: model.id, messages: [{ role: "user", content: prompt }], stream: false }),
+    }, deps.fetch ?? openRouterFetch, label) as { choices?: { message?: { content?: unknown } }[];
+      usage?: { prompt_tokens?: unknown; completion_tokens?: unknown }; error?: unknown } | null;
+    const raw = body?.choices?.[0]?.message?.content;
+    if (body?.error || typeof raw !== "string") throw new Error(`${label} response missing completion; check model availability and response schema.`);
+    const count = (value: unknown, text: string): number =>
+      typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.floor(value) : estimateTokens(text);
+    return parseVerdict(raw.trim(), `${label}:${model.id}`, model.family,
+      count(body?.usage?.prompt_tokens, prompt), count(body?.usage?.completion_tokens, raw), Date.now() - start);
+  } catch (error) {
+    const timedOut = error instanceof Error && error.name === "TimeoutError";
+    return newJurorError(`${label}:${model.id}`, model.family, [timedOut ? "ROUTER_TIMEOUT" : "ROUTER_UNREACHABLE"],
+      error instanceof Error && (timedOut || error.message.startsWith(`${label} `))
+        ? error.message : `${label} request failed; check connectivity and credentials.`,
+      Date.now() - start, "", 0, 0, timedOut ? "timeout" : "error");
+  }
+}
+
+/** Cascade across attested routers (in order) until `count` real verdicts from distinct, non-excluded
+ * families are collected. A lane that errors is recorded in `downLanes` and the cascade moves on. */
+export async function collectRouterJurors(
+  prompt: string,
+  count: number,
+  excludeFamilies: readonly string[],
+  downLanes: CrossFamilyDownLane[],
+  deps: RouterDeps = {},
+  run: typeof runRouterModel = runRouterModel,
+): Promise<JurorResult[]> {
+  const seen = new Set(excludeFamilies.map((f) => f.toLowerCase()));
+  const jurors: JurorResult[] = [];
+  for (const router of enabledRouters(deps)) {
+    if (jurors.length >= count) break;
+    let models: RouterModel[];
+    try {
+      models = await discoverRouterModels(router, deps);
+    } catch (error) {
+      downLanes.push({ family: router.spec.id, model: "", reason: error instanceof Error ? error.message : `${router.spec.id} discovery failed` });
+      continue;
+    }
+    for (const model of models) {
+      if (jurors.length >= count) break;
+      if (seen.has(model.family)) continue;
+      const juror = await invokeJuror(() => run(router, model, prompt, deps), model.family, `${router.spec.id}:${model.id}`);
+      if (returnedRealVerdict(juror)) { jurors.push(juror); seen.add(model.family); }
+      else downLanes.push(jurorDownLane(juror));
+    }
+  }
+  return jurors;
 }
 
 const AGY_BIN =
@@ -1575,6 +1757,9 @@ export interface OpenRouterPanelDeps {
   /** Liveness of a local OAuth CLI lane. Defaults to the capability detector, but only for a
    * lane whose run function is NOT injected, so injected test doubles are never second-guessed. */
   cliReachable?: (family: "google" | "openai") => Promise<{ reachable: boolean; reason?: string }>;
+  /** Injection point for the non-OpenRouter router lanes (fetch + env). */
+  router?: RouterDeps;
+  runRouterFn?: typeof runRouterModel;
 }
 
 interface SmallPanelMeta {
@@ -1646,13 +1831,13 @@ export function createSmallPanelRunner(
   return async (prompt: string): Promise<JurorResult[]> => {
     const key = deps.key ?? resolveOpenRouterKey(deps.env, deps.fileEnv);
     const downLanes: CrossFamilyDownLane[] = [];
+    // Lanes that already returned a real verdict from a non-Google family. A hybrid panel
+    // pairs one of these with agy (Google), so a missing `codex login` or a single
+    // rate-limited free model no longer drops the whole panel onto a dead Codex lane.
+    let survivors: JurorResult[] = [];
     if (key) {
       const discovery = await discoverOpenRouter(discover);
       const picks = discovery.reachable ? pickSmallPanelCandidates(discovery.byFamily) : null;
-      // Lanes that already returned a real verdict from a non-Google family. A hybrid panel
-      // pairs one of these with agy (Google), so a missing `codex login` or a single
-      // rate-limited free model no longer drops the whole panel onto a dead Codex lane.
-      let survivors: JurorResult[] = [];
       if (picks) {
         const jurors = await Promise.all(picks.map((pick) =>
           invokeJuror(() => openRouterFn(pick, prompt, { key }), openRouterFamily(pick) ?? "openrouter", pick.id),
@@ -1676,14 +1861,28 @@ export function createSmallPanelRunner(
           else downLanes.push(jurorDownLane(juror));
         }
       }
-      if (survivors.length > 0) {
-        const googleFn = deps?.runGoogleFn ?? runGoogleJudge;
-        const google = await invokeJuror(() => googleFn(prompt, "cheapest"), "google", "");
-        if (returnedRealVerdict(google) && survivors[0]!.family !== "google") {
-          const hybrid = [survivors[0]!, google];
-          smallPanelMetaMap.set(hybrid, { panelSource: "openrouter-agy-hybrid", downLanes });
-          return hybrid;
-        }
+    }
+
+    // Router cascade: top the panel up to two distinct families from attested strict-ZDR routers
+    // (Cloudflare, Groq, Cerebras, Nebius) before spending the agy/codex OAuth lanes.
+    if (survivors.length < 2) {
+      const extra = await collectRouterJurors(prompt, 2 - survivors.length,
+        survivors.map((j) => j.family), downLanes, deps.router, deps.runRouterFn);
+      survivors = [...survivors, ...extra];
+      if (survivors.length >= 2) {
+        const panel = survivors.slice(0, 2);
+        smallPanelMetaMap.set(panel, { panelSource: "router-cascade", downLanes });
+        return panel;
+      }
+    }
+
+    if (survivors.length > 0) {
+      const googleFn = deps?.runGoogleFn ?? runGoogleJudge;
+      const google = await invokeJuror(() => googleFn(prompt, "cheapest"), "google", "");
+      if (returnedRealVerdict(google) && survivors[0]!.family !== "google") {
+        const hybrid = [survivors[0]!, google];
+        smallPanelMetaMap.set(hybrid, { panelSource: "openrouter-agy-hybrid", downLanes });
+        return hybrid;
       }
     }
 
@@ -1790,6 +1989,9 @@ export function createTiebreakerRunner(
         if (juror.tokens_in || juror.tokens_out) failedCost = estimateOpenRouterCost(juror, paidPick.candidate);
       }
     }
+
+    const [routerPick] = await collectRouterJurors(prompt, 1, excludeFamilies, downLanes, deps.router, deps.runRouterFn);
+    if (routerPick) return finish(routerPick, "router-cascade", ["TIEBREAKER_TIER:router-cascade"]);
 
     const flags = ["TIEBREAKER_TIER:agy-codex-fallback"];
     let lastFailure: JurorResult | undefined;
@@ -2067,7 +2269,7 @@ export async function runCascade(
 
   // Cost estimate: $0 for OpenRouter free models, real pricing for paid OpenRouter, PRICING table for agy/codex
   const smallCost =
-    panelSource === "openrouter-default" ? 0 : estimateCost(small, "cheapest");
+    panelSource === "openrouter-default" || panelSource === "router-cascade" ? 0 : estimateCost(small, "cheapest");
   const bigCost = !big ? 0 : bigMeta?.candidate
     ? estimateOpenRouterCost(big, bigMeta.candidate)
     : estimateCost([big], "mostCapable");

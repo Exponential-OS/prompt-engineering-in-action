@@ -183,6 +183,30 @@ the API key and a matching strict-ZDR catalog entry. The request rechecks
 endpoint eligibility and the receipt uses the catalog pricing. Gemini names
 and other CLI model names select agy and codex, respectively.
 
+### Router lanes (5.5.0) — Cloudflare, Groq, Cerebras, Nebius
+
+After OpenRouter and before agy/codex, the panel and the tiebreaker cascade
+through OpenAI-compatible routers, in `JURY_ROUTER_ORDER` (default
+`cloudflare,groq,cerebras,nebius`), until two distinct families (panel) or one
+non-excluded family (tiebreaker) return a real verdict. Reported as
+`panel_source: "router-cascade"` / `tiebreaker_tier: "router-cascade"`.
+
+A lane is live only when ALL of these resolve (`process.env` ->
+`~/.co-dialectic/.env` -> `$CYBORG_WORKSPACE_ENV`):
+
+| Router | Key | Extra | Attestation |
+|---|---|---|---|
+| Cloudflare Workers AI | `CLOUDFLARE_API_TOKEN` | `CLOUDFLARE_ACCOUNT_ID`, and `JURY_CLOUDFLARE_MODELS` (comma list) | `JURY_CLOUDFLARE_ZDR=1` |
+| Groq | `GROQ_API_KEY` | enable ZDR in Groq Console > Data Controls | `JURY_GROQ_ZDR=1` |
+| Cerebras | `CEREBRAS_API_KEY` | | `JURY_CEREBRAS_ZDR=1` |
+| Nebius Token Factory | `NEBIUS_API_KEY` | enable org-level ZDR in the console | `JURY_NEBIUS_ZDR=1` |
+
+`JURY_<ID>_ZDR=1` is the operator's statement that the account really has the
+no-retention setting or contract. Without it the lane never runs, because none
+of these routers publishes a machine-readable ZDR catalog. Models are discovered
+live from `<base>/models`; `JURY_<ID>_MODELS` overrides discovery. No model IDs
+are pinned in code.
+
 ### Quality telemetry & shadow comparison
 
 - **Quality log (`$JURY_QUALITY_LOG`, default `~/.co-dialectic/jury-quality-log.jsonl`)**
