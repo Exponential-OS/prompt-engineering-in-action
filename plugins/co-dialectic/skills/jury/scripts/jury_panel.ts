@@ -466,6 +466,20 @@ export function groupFreeOpenRouterModels(
   };
 }
 
+/** Optional workspace env file, named by CYBORG_WORKSPACE_ENV (process env, then ~/.co-dialectic/.env).
+ * There is deliberately NO default path: this plugin ships in a public catalog, and a default inside one
+ * person's home directory is a leak and a product bug on every other machine. */
+function workspaceEnvValue(
+  name: string,
+  env: Record<string, string | undefined>,
+  fileEnv: Record<string, string>,
+): string | undefined {
+  const configured = env.CYBORG_WORKSPACE_ENV?.trim() || fileEnv["CYBORG_WORKSPACE_ENV"]?.trim();
+  if (!configured) return undefined;
+  const path = configured.startsWith("~/") ? join(homedir(), configured.slice(2)) : configured;
+  return loadEnv(path)[name]?.trim() || undefined;
+}
+
 /** The workspace file is optional and read lazily, only if higher-priority keys
  * are absent. It never becomes a portability requirement or loads unrelated vars.
  */
@@ -475,9 +489,7 @@ export function resolveOpenRouterKey(
 ): string | undefined {
   const key = env.OPENROUTER_API_KEY?.trim() || fileEnv["OPENROUTER_API_KEY"]?.trim();
   if (key) return key;
-  const configured = env.CYBORG_WORKSPACE_ENV ?? "~/anand-career-os/.env";
-  const path = configured.startsWith("~/") ? join(homedir(), configured.slice(2)) : configured;
-  return loadEnv(path)["OPENROUTER_API_KEY"]?.trim() || undefined;
+  return workspaceEnvValue("OPENROUTER_API_KEY", env, fileEnv);
 }
 
 type OpenRouterFetch = (url: string, init: RequestInit) => Promise<Response>;
@@ -722,9 +734,7 @@ function routerSetting(name: string, deps: RouterDeps): string | undefined {
   const env = deps.env ?? process.env;
   const direct = env[name]?.trim() || (deps.fileEnv ?? ENV_FILE)[name]?.trim();
   if (direct) return direct;
-  const configured = env.CYBORG_WORKSPACE_ENV ?? "~/anand-career-os/.env";
-  const path = configured.startsWith("~/") ? join(homedir(), configured.slice(2)) : configured;
-  return loadEnv(path)[name]?.trim() || undefined;
+  return workspaceEnvValue(name, env, deps.fileEnv ?? ENV_FILE);
 }
 
 /** Routers that are fully configured AND attested strict-ZDR, in cascade order. */

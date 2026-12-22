@@ -151,8 +151,7 @@ persona (if any) was active:
 ## Default routing — OpenRouter free lane + agy/codex fallback
 
 When `OPENROUTER_API_KEY` is available (resolved in order: `process.env` →
-`~/.co-dialectic/.env` → `$CYBORG_WORKSPACE_ENV`, default
-`{workspace_root}/.env`), the cascade defaults to **two free (`:free`)
+`~/.co-dialectic/.env` → the file named by `$CYBORG_WORKSPACE_ENV`, if set; there is no default path), the cascade defaults to **two free (`:free`)
 OpenRouter models from two distinct underlying provider families** at `$0`
 marginal cost. `agy` and `codex` are no longer the default judges — they are
 now the **automatic fallback panel**.

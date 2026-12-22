@@ -1461,3 +1461,10 @@ Pre-3.0 history lives in git tags and commit log. `git log --oneline --tags` for
 - **Known gap:** router-lane cost is reported as 0 (Nebius draws on prepaid credit once the free credit ends).
 - Tests: new `router_lanes.test.ts` (8), attestation gate mutation-checked.
 - **Fix-and-rejudge, ON BY DEFAULT**: owner requirement 2026-12-22, default-on confirmed 12:26 PM PT. Opt out with `--no-auto-fix` or `JURY_AUTOFIX=0`. `final_verdict` under auto-fix describes the REVISED draft; `fix_loop.original_verdict` is the verdict on the draft as submitted, and the task-completed judge gate passes `--no-auto-fix` so it keeps judging the artifact as submitted. Judges return `required_fixes` tagged `changes_meaning`; non-meaning fixes are applied by a fixer lane and the jury re-runs, bounded (default 2 rounds, max 5). Any fix that would change meaning, thesis or framing is never applied: held in `fix_loop.held_for_owner`, CLI exit 4. Fail-closed classification (only boolean `false` applies; disagreement or missing holds). New `autofix.ts`, `autofix.test.ts` (20 tests; both the meaning guard and the round bound mutation-checked).
+
+---
+
+## [5.5.1] - 2026-12-22 - no default path inside one person's home directory (XOS-521)
+
+- The marketplace validator rejected 5.5.0: `jury_panel.ts` defaulted the workspace env file to a path in the author's home directory (a leak and a product bug on every other machine; the pattern predates 5.5.0 in `resolveOpenRouterKey` and was copied into the router settings reader). Both now go through one helper with **no default**: the file is used only when `CYBORG_WORKSPACE_ENV` is set (process env, then `~/.co-dialectic/.env`).
+- **Migration:** if your keys live in a workspace `.env`, add `CYBORG_WORKSPACE_ENV=<path>` to `~/.co-dialectic/.env`.

@@ -118,3 +118,15 @@ describe("panel + tiebreaker integration", () => {
     expect(juror.verdict).toBe("pass");
   });
 });
+
+describe("no default workspace path", () => {
+  test("without CYBORG_WORKSPACE_ENV nothing outside the env and ~/.co-dialectic/.env is read", async () => {
+    const { resolveOpenRouterKey } = await import("./jury_panel.ts");
+    expect(resolveOpenRouterKey({}, {})).toBeUndefined();
+    expect(enabledRouters({ env: { GROQ_API_KEY: "g", JURY_GROQ_ZDR: "1" }, fileEnv: {} }).map((r) => r.spec.id)).toEqual(["groq"]);
+  });
+  test("the shipped source names no user-specific path", async () => {
+    const { readFileSync } = await import("node:fs");
+    expect(readFileSync(new URL("./jury_panel.ts", import.meta.url), "utf-8")).not.toMatch(/~\/anand/);
+  });
+});
