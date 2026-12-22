@@ -1446,3 +1446,18 @@ Pre-3.0 history lives in git tags and commit log. `git log --oneline --tags` for
 - **Change:** the tiebreaker consults the capability detector and skips a CLI lane already known to be down, flagging `CLI_LANE_SKIPPED:<family>` and recording a down-lane reason, instead of spawning it to rediscover the failure. The no-verdict error now names the skipped lanes and the families already used in stage 1.
 - **Not changed:** strict ZDR is not relaxed. A third eligible family needs `codex login`, OpenRouter credit, or an explicit ZDR decision by the operator.
 - Tests: 108 pass (was 107).
+
+---
+
+## [5.5.0] - 2026-12-22 - router lanes: Cloudflare, Groq, Cerebras, Nebius join the cascade (XOS-521)
+
+- **Finding:** the jury was "blocking everything" because OpenRouter's free strict-ZDR pool holds exactly one text model (`z-ai/glm-5.3:free`, one family). A two-family free panel could rarely form, the paid tier needed credit, and the agy/codex fallback was down whenever `codex login` lapsed. Verified live 2026-12-22 against `/api/v1/endpoints/zdr` (research: `WIP/xOS-platform/research/2026-12-22-jury-router-comparison.md` in the workspace repo).
+- **Change:** four OpenAI-compatible router lanes (Cloudflare Workers AI, Groq, Cerebras, Nebius Token Factory) cascade after OpenRouter and BEFORE agy/codex, for both the small-fish panel (`panel_source: "router-cascade"`) and the tiebreaker (`tiebreaker_tier: "router-cascade"`). Families are derived to match OpenRouter's author prefixes, so stage-1 family exclusion works across lanes.
+- **Cloudflare Workers AI is the primary router lane** (default `JURY_ROUTER_ORDER` starts with `cloudflare`); paid models are allowed, nothing restricts it to free.
+- **Strict ZDR is an explicit attestation, not an assumption.** None of these routers publishes a machine-readable ZDR catalog. A lane runs only when its key is set AND `JURY_<ID>_ZDR=1` records that the operator confirmed the no-retention setting/contract. No attestation, no request, no prompt leaves the machine.
+- **No model pins.** Models come from live `GET <base>/models`, or from the operator's `JURY_<ID>_MODELS` list (needed for Cloudflare, whose OpenAI-compat model listing is unverified).
+- Env: `CLOUDFLARE_API_TOKEN` + `CLOUDFLARE_ACCOUNT_ID`, `GROQ_API_KEY`, `CEREBRAS_API_KEY`, `NEBIUS_API_KEY`; `JURY_ROUTER_ORDER` (default `cloudflare,groq,cerebras,nebius`). Read from `process.env` -> `~/.co-dialectic/.env` -> `$CYBORG_WORKSPACE_ENV`.
+- **Not verified live:** no router keys were available when this shipped; the lanes are covered by injected-fetch tests only. First real run per router is the live test.
+- **Known gap:** router-lane cost is reported as 0 (Nebius draws on prepaid credit once the free credit ends).
+- Tests: new `router_lanes.test.ts` (8), attestation gate mutation-checked.
+- **Fix-and-rejudge, ON BY DEFAULT**: owner requirement 2026-12-22, default-on confirmed 12:26 PM PT. Opt out with `--no-auto-fix` or `JURY_AUTOFIX=0`. `final_verdict` under auto-fix describes the REVISED draft; `fix_loop.original_verdict` is the verdict on the draft as submitted, and the task-completed judge gate passes `--no-auto-fix` so it keeps judging the artifact as submitted. Judges return `required_fixes` tagged `changes_meaning`; non-meaning fixes are applied by a fixer lane and the jury re-runs, bounded (default 2 rounds, max 5). Any fix that would change meaning, thesis or framing is never applied: held in `fix_loop.held_for_owner`, CLI exit 4. Fail-closed classification (only boolean `false` applies; disagreement or missing holds). New `autofix.ts`, `autofix.test.ts` (20 tests; both the meaning guard and the round bound mutation-checked).

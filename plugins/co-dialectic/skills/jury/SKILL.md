@@ -183,6 +183,53 @@ the API key and a matching strict-ZDR catalog entry. The request rechecks
 endpoint eligibility and the receipt uses the catalog pricing. Gemini names
 and other CLI model names select agy and codex, respectively.
 
+### Router lanes (5.5.0) — Cloudflare, Groq, Cerebras, Nebius
+
+After OpenRouter and before agy/codex, the panel and the tiebreaker cascade
+through OpenAI-compatible routers, in `JURY_ROUTER_ORDER` (default
+`cloudflare,groq,cerebras,nebius`), until two distinct families (panel) or one
+non-excluded family (tiebreaker) return a real verdict. Reported as
+`panel_source: "router-cascade"` / `tiebreaker_tier: "router-cascade"`.
+
+A lane is live only when ALL of these resolve (`process.env` ->
+`~/.co-dialectic/.env` -> `$CYBORG_WORKSPACE_ENV`):
+
+| Router | Key | Extra | Attestation |
+|---|---|---|---|
+| Cloudflare Workers AI | `CLOUDFLARE_API_TOKEN` | `CLOUDFLARE_ACCOUNT_ID`, and `JURY_CLOUDFLARE_MODELS` (comma list) | `JURY_CLOUDFLARE_ZDR=1` |
+| Groq | `GROQ_API_KEY` | enable ZDR in Groq Console > Data Controls | `JURY_GROQ_ZDR=1` |
+| Cerebras | `CEREBRAS_API_KEY` | | `JURY_CEREBRAS_ZDR=1` |
+| Nebius Token Factory | `NEBIUS_API_KEY` | enable org-level ZDR in the console | `JURY_NEBIUS_ZDR=1` |
+
+`JURY_<ID>_ZDR=1` is the operator's statement that the account really has the
+no-retention setting or contract. Without it the lane never runs, because none
+of these routers publishes a machine-readable ZDR catalog. Models are discovered
+live from `<base>/models`; `JURY_<ID>_MODELS` overrides discovery. No model IDs
+are pinned in code.
+
+### Fix-and-rejudge (ON by default, 5.5.0)
+
+`bun run jury_panel.ts --rubric <slug> --artifact-file draft.md [--no-auto-fix] [--max-fix-rounds N] [--revised-out revised.md]`
+
+On by default. Opt out with `--no-auto-fix` or `JURY_AUTOFIX=0` (last CLI flag wins over env). Opt out whenever the
+verdict must describe the artifact exactly as submitted, e.g. a gate: `final_verdict` under auto-fix describes the
+REVISED draft; the verdict on the original is `fix_loop.original_verdict`. `hooks/task-completed-judge-gate.ts`
+passes `--no-auto-fix` for this reason.
+
+When the panel fails a draft, judges are asked for `required_fixes`, each tagged `changes_meaning: true|false`.
+The loop applies the fixes tagged `false`, then re-judges, for at most N fix rounds (default 2, max 5; N+1
+judgings, the last verifies the final fix). A fix that would change the owner's meaning, thesis or framing is
+**never applied**: it goes to `fix_loop.held_for_owner` and the CLI exits **4**.
+
+The meaning boundary fails closed. A fix is applied only if a judge said boolean `changes_meaning: false` and no
+judge said otherwise about the same fix. Missing, null, string, or judges disagreeing: held.
+
+`fix_loop.status`: `passed`, `held_for_owner`, `no_fixes_offered`, `max_rounds`, `fixer_failed` (no lane
+returned a revision, it changed nothing, or length drifted more than 35%), `not_reviewed`, `not_failing`.
+The fixer reuses the judge lanes (OpenRouter strict-ZDR, attested routers, agy, codex), so the draft only goes
+to surfaces the jury already trusts. `--revised-out` never overwrites `--artifact-file`; the revised text is
+also in `fix_loop.revised_artifact`.
+
 ### Quality telemetry & shadow comparison
 
 - **Quality log (`$JURY_QUALITY_LOG`, default `~/.co-dialectic/jury-quality-log.jsonl`)**
