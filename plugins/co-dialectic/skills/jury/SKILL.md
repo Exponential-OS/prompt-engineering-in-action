@@ -164,7 +164,7 @@ now the **automatic fallback panel**.
   and family derivation leave fewer than 2 distinct families, or
 - Either OpenRouter juror fails or times out at invocation time.
 
-**Automatic tiebreaker routing** excludes the families that returned panel verdicts.
+**Automatic tiebreaker routing** excludes the families that returned panel verdicts. The order below is the OpenRouter slice of the full priority in "Lane priority" above (routers and cascading escalation interleave per that section).
 
 1. **Free OpenRouter.** Try eligible models in curated order, then try other
    eligible models in discovery order. Each inference request rechecks strict
@@ -181,6 +181,25 @@ family already on the panel. A slash-delimited OpenRouter model ID requires
 the API key and a matching strict-ZDR catalog entry. The request rechecks
 endpoint eligibility and the receipt uses the catalog pricing. Gemini names
 and other CLI model names select agy and codex, respectively.
+
+### Lane priority (owner rule, 5.6.0)
+
+Encoded in `jury_panel.ts` as `LANE_PRIORITY`, walked by both the small panel and the tiebreaker:
+
+1. **Free routers.** Every free lane, in lane order: OpenRouter free strict-ZDR and each router whose tier is `free`
+   (Cloudflare, Groq, Cerebras by default).
+2. **Paid routers.** Only when the free lanes are unavailable, rate-limited or exhausted: OpenRouter paid and each router
+   whose tier is `paid` (Nebius by default). Tier beats lane order: a paid router listed first is still tried after
+   every free one.
+3. **Local models.** agy / codex CLIs.
+4. **Cascading escalation** when only two families exist. If no third distinct family is reachable, the tiebreaker
+   re-asks a family that already judged, with a DIFFERENT model (free lanes, paid lanes, then the local CLI's most
+   capable model). It is not a third opinion, so it is flagged `TIEBREAKER_TIER:cascading-escalation` and
+   `TIEBREAKER_SAME_FAMILY:<family>`.
+
+Lane order within a tier is `JURY_ROUTER_ORDER` (default `cloudflare,openrouter,groq,cerebras,nebius`; Cloudflare is
+the preferred router; `openrouter` is inserted first if omitted). Override a router's tier with `JURY_<ID>_TIER=free|paid`.
+Paid usage is accepted; paid OpenRouter is costed, paid router lanes are not priced (known gap).
 
 ### Router lanes (5.5.0) — Cloudflare, Groq, Cerebras, Nebius
 
@@ -210,10 +229,10 @@ are pinned in code.
 
 `bun run jury_panel.ts --rubric <slug> --artifact-file draft.md [--no-auto-fix] [--max-fix-rounds N] [--revised-out revised.md]`
 
-On by default. Opt out with `--no-auto-fix` or `JURY_AUTOFIX=0` (last CLI flag wins over env). Opt out whenever the
-verdict must describe the artifact exactly as submitted, e.g. a gate: `final_verdict` under auto-fix describes the
-REVISED draft; the verdict on the original is `fix_loop.original_verdict`. `hooks/task-completed-judge-gate.ts`
-passes `--no-auto-fix` for this reason.
+On by default. Opt out with `--no-auto-fix` or `JURY_AUTOFIX=0` (last CLI flag wins over env). The top-level `final_verdict` is ALWAYS the verdict on the draft exactly as submitted, so a
+caller that reads it (a gate, a Stop hook) can never be told "pass" about a draft that was rewritten behind its back.
+The outcome of the fixes lives in `fix_loop` (`status`, `revised_verdict`, `revised_artifact`). Callers that only want a
+verdict should still pass `--no-auto-fix` to skip the extra fixer and re-judge calls (`hooks/task-completed-judge-gate.ts` does).
 
 When the panel fails a draft, judges are asked for `required_fixes`, each tagged `changes_meaning: true|false`.
 The loop applies the fixes tagged `false`, then re-judges, for at most N fix rounds (default 2, max 5; N+1

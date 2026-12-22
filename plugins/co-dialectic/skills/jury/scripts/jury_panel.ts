@@ -97,6 +97,7 @@ export type TiebreakerTier =
   | "openrouter-free"
   | "openrouter-paid"
   | "router-cascade"
+  | "cascading-escalation"
   | "agy-codex-fallback"
   | "explicit-override";
 
@@ -692,20 +693,24 @@ export async function runOpenRouter(
 // leaves the machine. Models are discovered live from `<base>/models` (or listed by the operator
 // in `JURY_<ID>_MODELS`), never pinned here, so a model release cannot strand the lane (XOS-456).
 
+export type LaneTier = "free" | "paid";
+
 export interface RouterSpec {
   id: string;
   keyEnv: string;
+  /** Which cost tier this router's lane belongs to unless `JURY_<ID>_TIER` overrides it. */
+  defaultTier: LaneTier;
   /** Returns the OpenAI-compatible base URL, or undefined when a required setting is missing. */
   baseUrl: (env: Record<string, string | undefined>) => string | undefined;
 }
 
 export const ROUTER_SPECS: readonly RouterSpec[] = [
-  { id: "cloudflare", keyEnv: "CLOUDFLARE_API_TOKEN",
+  { id: "cloudflare", keyEnv: "CLOUDFLARE_API_TOKEN", defaultTier: "free",
     baseUrl: (env) => env.CLOUDFLARE_ACCOUNT_ID?.trim()
       ? `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(env.CLOUDFLARE_ACCOUNT_ID.trim())}/ai/v1` : undefined },
-  { id: "groq", keyEnv: "GROQ_API_KEY", baseUrl: () => "https://api.groq.com/openai/v1" },
-  { id: "cerebras", keyEnv: "CEREBRAS_API_KEY", baseUrl: () => "https://api.cerebras.ai/v1" },
-  { id: "nebius", keyEnv: "NEBIUS_API_KEY", baseUrl: () => "https://api.tokenfactory.nebius.com/v1" },
+  { id: "groq", keyEnv: "GROQ_API_KEY", defaultTier: "free", baseUrl: () => "https://api.groq.com/openai/v1" },
+  { id: "cerebras", keyEnv: "CEREBRAS_API_KEY", defaultTier: "free", baseUrl: () => "https://api.cerebras.ai/v1" },
+  { id: "nebius", keyEnv: "NEBIUS_API_KEY", defaultTier: "paid", baseUrl: () => "https://api.tokenfactory.nebius.com/v1" },
 ];
 
 /** Family names match OpenRouter's author prefixes so stage-1 `excludeFamilies` works across lanes. */
@@ -737,20 +742,37 @@ function routerSetting(name: string, deps: RouterDeps): string | undefined {
   return workspaceEnvValue(name, env, deps.fileEnv ?? ENV_FILE);
 }
 
-/** Routers that are fully configured AND attested strict-ZDR, in cascade order. */
-export function enabledRouters(deps: RouterDeps = {}): { spec: RouterSpec; base: string; key: string }[] {
-  const order = (routerSetting("JURY_ROUTER_ORDER", deps) ?? ROUTER_SPECS.map((s) => s.id).join(","))
-    .split(",").map((s) => s.trim().toLowerCase()).filter(Boolean);
+/** THE lane priority (owner rule, 2026-12-22): free routers, then paid routers, then local CLIs
+ * (agy / codex), then cascading escalation inside the already-judged families when no third
+ * distinct family exists. Both the small panel and the tiebreaker walk this list in order. */
+export const LANE_PRIORITY = ["free-routers", "paid-routers", "local-cli", "cascading-escalation"] as const;
+
+/** Lane order WITHIN a cost tier. "openrouter" is a lane like any router. Cloudflare is the preferred
+ * router, so it leads; OpenRouter is inserted first when the operator's list omits it. */
+export const DEFAULT_ROUTER_ORDER = "cloudflare,openrouter,groq,cerebras,nebius";
+
+export function laneOrder(deps: RouterDeps = {}): string[] {
+  const listed = (routerSetting("JURY_ROUTER_ORDER", deps) ?? DEFAULT_ROUTER_ORDER)
+    .split(",").map((id) => id.trim().toLowerCase()).filter(Boolean);
+  return listed.includes("openrouter") ? listed : ["openrouter", ...listed];
+}
+
+export interface EnabledRouter { spec: RouterSpec; base: string; key: string; tier: LaneTier }
+
+/** Routers that are fully configured AND attested strict-ZDR, in lane order, optionally one tier only. */
+export function enabledRouters(deps: RouterDeps = {}, tier?: LaneTier): EnabledRouter[] {
   const lookup: Record<string, string | undefined> = {};
   for (const name of ["CLOUDFLARE_ACCOUNT_ID"]) lookup[name] = routerSetting(name, deps);
-  const out: { spec: RouterSpec; base: string; key: string }[] = [];
-  for (const id of order) {
+  const out: EnabledRouter[] = [];
+  for (const id of laneOrder(deps)) {
     const spec = ROUTER_SPECS.find((s) => s.id === id);
     if (!spec) continue;
     const key = routerSetting(spec.keyEnv, deps);
     const attested = routerSetting(`JURY_${id.toUpperCase()}_ZDR`, deps) === "1";
     const base = spec.baseUrl(lookup);
-    if (key && attested && base) out.push({ spec, base, key });
+    const configured = routerSetting(`JURY_${id.toUpperCase()}_TIER`, deps);
+    const laneTier: LaneTier = configured === "free" || configured === "paid" ? configured : spec.defaultTier;
+    if (key && attested && base && (!tier || laneTier === tier)) out.push({ spec, base, key, tier: laneTier });
   }
   return out;
 }
@@ -784,6 +806,7 @@ async function routerJson(url: string, init: RequestInit, fetcher: OpenRouterFet
 export async function discoverRouterModels(
   router: { spec: RouterSpec; base: string; key: string },
   deps: RouterDeps = {},
+  all = false,
 ): Promise<RouterModel[]> {
   const fetcher = deps.fetch ?? openRouterFetch;
   const listed = routerSetting(`JURY_${router.spec.id.toUpperCase()}_MODELS`, deps);
@@ -792,11 +815,15 @@ export async function discoverRouterModels(
     : ((await routerJson(`${router.base}/models`, { headers: { Authorization: `Bearer ${router.key}` } }, fetcher, router.spec.id) as
         { data?: { id?: unknown }[] } | null)?.data ?? []).flatMap((row) => typeof row.id === "string" ? [row.id] : []);
   const byFamily = new Map<string, RouterModel>();
+  const everyModel: RouterModel[] = [];
   for (const id of ids) {
     const family = routerFamily(id);
-    if (family && !byFamily.has(family)) byFamily.set(family, { router: router.spec.id, id, family });
+    if (!family) continue;
+    everyModel.push({ router: router.spec.id, id, family });
+    if (!byFamily.has(family)) byFamily.set(family, { router: router.spec.id, id, family });
   }
-  return [...byFamily.values()];
+  // `all` lists every model (cascading escalation needs a DIFFERENT model of an already-judged family).
+  return all ? everyModel : [...byFamily.values()];
 }
 
 export async function runRouterModel(
@@ -841,10 +868,12 @@ export async function collectRouterJurors(
   downLanes: CrossFamilyDownLane[],
   deps: RouterDeps = {},
   run: typeof runRouterModel = runRouterModel,
+  scope: { tier?: LaneTier; lane?: string } = {},
 ): Promise<JurorResult[]> {
   const seen = new Set(excludeFamilies.map((f) => f.toLowerCase()));
   const jurors: JurorResult[] = [];
-  for (const router of enabledRouters(deps)) {
+  for (const router of enabledRouters(deps, scope.tier)) {
+    if (scope.lane && router.spec.id !== scope.lane) continue;
     if (jurors.length >= count) break;
     let models: RouterModel[];
     try {
@@ -1792,6 +1821,8 @@ export interface OpenRouterPanelDeps {
 interface SmallPanelMeta {
   panelSource: PanelSource;
   downLanes: CrossFamilyDownLane[];
+  /** Paid OpenRouter spend inside the panel. Paid router lanes are not priced (known gap). */
+  costUsd?: number;
 }
 
 interface TiebreakerMeta {
@@ -1858,57 +1889,80 @@ export function createSmallPanelRunner(
   return async (prompt: string): Promise<JurorResult[]> => {
     const key = deps.key ?? resolveOpenRouterKey(deps.env, deps.fileEnv);
     const downLanes: CrossFamilyDownLane[] = [];
-    // Lanes that already returned a real verdict from a non-Google family. A hybrid panel
-    // pairs one of these with agy (Google), so a missing `codex login` or a single
-    // rate-limited free model no longer drops the whole panel onto a dead Codex lane.
+    // Lanes that already returned a real verdict. A hybrid panel pairs one of these with agy
+    // (Google), so a missing `codex login` or a single rate-limited free model no longer drops
+    // the whole panel onto a dead Codex lane.
     let survivors: JurorResult[] = [];
-    if (key) {
-      const discovery = await discoverOpenRouter(discover);
-      const picks = discovery.reachable ? pickSmallPanelCandidates(discovery.byFamily) : null;
-      if (picks) {
-        const jurors = await Promise.all(picks.map((pick) =>
-          invokeJuror(() => openRouterFn(pick, prompt, { key }), openRouterFamily(pick) ?? "openrouter", pick.id),
-        ));
-        downLanes.push(...jurors.filter((juror) => !returnedRealVerdict(juror)).map(jurorDownLane));
-        if (downLanes.length === 0) {
-          smallPanelMetaMap.set(jurors, { panelSource: "openrouter-default", downLanes });
-          return jurors;
+    let costUsd = 0;
+    const sources = new Set<string>();
+    const need = () => 2 - survivors.length;
+    let discovery: OpenRouterDiscovery | undefined;
+    const orDiscovery = async () => (discovery ??= await discoverOpenRouter(discover));
+
+    const openRouterLane = async (tier: LaneTier): Promise<void> => {
+      if (!key) return;
+      const found = await orDiscovery();
+      if (tier === "free" && need() === 2) {
+        const picks = found.reachable ? pickSmallPanelCandidates(found.byFamily) : null;
+        if (picks) {
+          const jurors = await Promise.all(picks.map((pick) =>
+            invokeJuror(() => openRouterFn(pick, prompt, { key }), openRouterFamily(pick) ?? "openrouter", pick.id),
+          ));
+          downLanes.push(...jurors.filter((juror) => !returnedRealVerdict(juror)).map(jurorDownLane));
+          const real = jurors.filter(returnedRealVerdict);
+          if (real.length) sources.add("openrouter-free");
+          survivors.push(...real);
+          return;
         }
-        survivors = jurors.filter(returnedRealVerdict);
-      } else {
-        const only = Object.values(discovery.byFamily).flat();
-        downLanes.push(discovery.down_lane ?? {
+        downLanes.push(found.down_lane ?? {
           family: "openrouter", model: "", reason: "OpenRouter returned fewer than 2 distinct families",
         });
-        const lone = only.length > 0 ? pickSmallPanelCandidates({ one: only, two: only }) : null;
-        if (lone) {
-          const juror = await invokeJuror(() => openRouterFn(lone[0], prompt, { key }),
-            openRouterFamily(lone[0]) ?? "openrouter", lone[0].id);
-          if (returnedRealVerdict(juror)) survivors = [juror];
-          else downLanes.push(jurorDownLane(juror));
-        }
+      }
+      // One family at a time, preferred order, skipping families already on the panel.
+      const pool = tier === "free" ? found.byFamily : (found.paidByFamily ?? {});
+      const prefs = tier === "free" ? TIEBREAKER_FREE_PREFERENCES : TIEBREAKER_PAID_PREFERENCES;
+      let attempts = 0;
+      for (const pick of rankTiebreakerCandidates(pool, survivors.map((j) => j.family), prefs)) {
+        if (need() <= 0 || attempts >= 4) break;
+        if (survivors.some((j) => j.family === pick.family)) continue;
+        attempts++;
+        const juror = await invokeJuror(() => openRouterFn(pick.candidate, prompt, { key }), pick.family, pick.candidate.id);
+        if (returnedRealVerdict(juror)) {
+          survivors.push(juror);
+          sources.add(tier === "free" ? "openrouter-free" : "openrouter-paid");
+          if (tier === "paid") costUsd += estimateOpenRouterCost(juror, pick.candidate);
+        } else downLanes.push(jurorDownLane(juror));
+      }
+    };
+
+    // LANE_PRIORITY tiers 1 and 2: every free lane (in lane order), then every paid lane.
+    const order = laneOrder(deps.router);
+    for (const tier of ["free", "paid"] as const) {
+      for (const lane of order) {
+        if (need() <= 0) break;
+        if (lane === "openrouter") { await openRouterLane(tier); continue; }
+        const got = await collectRouterJurors(prompt, need(), survivors.map((j) => j.family), downLanes,
+          deps.router, deps.runRouterFn, { tier, lane });
+        if (got.length) sources.add("router");
+        survivors.push(...got);
       }
     }
-
-    // Router cascade: top the panel up to two distinct families from attested strict-ZDR routers
-    // (Cloudflare, Groq, Cerebras, Nebius) before spending the agy/codex OAuth lanes.
-    if (survivors.length < 2) {
-      const extra = await collectRouterJurors(prompt, 2 - survivors.length,
-        survivors.map((j) => j.family), downLanes, deps.router, deps.runRouterFn);
-      survivors = [...survivors, ...extra];
-      if (survivors.length >= 2) {
-        const panel = survivors.slice(0, 2);
-        smallPanelMetaMap.set(panel, { panelSource: "router-cascade", downLanes });
-        return panel;
-      }
+    if (survivors.length >= 2) {
+      const panel = survivors.slice(0, 2);
+      const freeOpenRouterOnly = sources.size === 1 && sources.has("openrouter-free");
+      smallPanelMetaMap.set(panel, {
+        panelSource: freeOpenRouterOnly ? "openrouter-default" : "router-cascade", downLanes, costUsd,
+      });
+      return panel;
     }
 
+    // LANE_PRIORITY tier 3: local CLIs.
     if (survivors.length > 0) {
       const googleFn = deps?.runGoogleFn ?? runGoogleJudge;
       const google = await invokeJuror(() => googleFn(prompt, "cheapest"), "google", "");
       if (returnedRealVerdict(google) && survivors[0]!.family !== "google") {
         const hybrid = [survivors[0]!, google];
-        smallPanelMetaMap.set(hybrid, { panelSource: "openrouter-agy-hybrid", downLanes });
+        smallPanelMetaMap.set(hybrid, { panelSource: "openrouter-agy-hybrid", downLanes, costUsd });
         return hybrid;
       }
     }
@@ -1927,6 +1981,8 @@ export async function runSmallPanel(prompt: string): Promise<JurorResult[]> {
 
 export interface TiebreakerContext {
   excludeFamilies?: string[];
+  /** Models already used in stage 1, so cascading escalation picks a DIFFERENT model. */
+  excludeModels?: string[];
 }
 
 export function createTiebreakerRunner(
@@ -1956,6 +2012,7 @@ export function createTiebreakerRunner(
   return async (prompt, tiebreakerModel, context) => {
     const key = deps.key ?? resolveOpenRouterKey(deps.env, deps.fileEnv);
     const excludeFamilies = (context?.excludeFamilies ?? []).map((family) => family.trim().toLowerCase());
+    const excludeModels = new Set(context?.excludeModels ?? []);
     const downLanes: CrossFamilyDownLane[] = [];
     let failedCost = 0;
 
@@ -1991,35 +2048,50 @@ export function createTiebreakerRunner(
       return finish(juror, "explicit-override");
     }
 
-    if (key) {
-      const discovery = await discoverOpenRouter(discover);
-      // reachable describes two-family free panel readiness. A tiebreaker only
-      // needs one distinct candidate, and the paid pool can still be usable.
-      if (!discovery.reachable && discovery.down_lane) downLanes.push(discovery.down_lane);
-
-      const freePicks = rankTiebreakerCandidates(discovery.byFamily, excludeFamilies, TIEBREAKER_FREE_PREFERENCES);
-      for (const pick of freePicks) {
-        const juror = await invokeOpenRouter(pick.candidate, key);
-        if (returnedRealVerdict(juror)) {
-          return finish(juror, "openrouter-free", pick.curatedMiss ? ["TIEBREAKER_CURATED_LIST_MISSED:free"] : [], pick.candidate);
-        }
-        downLanes.push(jurorDownLane(juror));
+    let discovery: OpenRouterDiscovery | undefined;
+    const orDiscovery = async (): Promise<OpenRouterDiscovery> => {
+      if (!discovery) {
+        discovery = await discoverOpenRouter(discover);
+        // reachable describes two-family free panel readiness; a tiebreaker only needs one family.
+        if (!discovery.reachable && discovery.down_lane) downLanes.push(discovery.down_lane);
       }
+      return discovery;
+    };
+    const order = laneOrder(deps.router);
 
-      const paidPick = selectTiebreakerCandidate(discovery.paidByFamily ?? {}, excludeFamilies, TIEBREAKER_PAID_PREFERENCES);
-      if (paidPick) {
-        const juror = await invokeOpenRouter(paidPick.candidate, key);
-        if (returnedRealVerdict(juror)) {
-          return finish(juror, "openrouter-paid", paidPick.curatedMiss ? ["TIEBREAKER_CURATED_LIST_MISSED:paid"] : [], paidPick.candidate);
+    // LANE_PRIORITY tiers 1 and 2: free lanes first, then paid lanes, each in lane order.
+    for (const tier of ["free", "paid"] as const) {
+      for (const lane of order) {
+        if (lane === "openrouter") {
+          if (!key) continue;
+          const found = await orDiscovery();
+          if (tier === "free") {
+            for (const pick of rankTiebreakerCandidates(found.byFamily, excludeFamilies, TIEBREAKER_FREE_PREFERENCES)) {
+              const juror = await invokeOpenRouter(pick.candidate, key);
+              if (returnedRealVerdict(juror)) {
+                return finish(juror, "openrouter-free", pick.curatedMiss ? ["TIEBREAKER_CURATED_LIST_MISSED:free"] : [], pick.candidate);
+              }
+              downLanes.push(jurorDownLane(juror));
+            }
+          } else {
+            const paidPick = selectTiebreakerCandidate(found.paidByFamily ?? {}, excludeFamilies, TIEBREAKER_PAID_PREFERENCES);
+            if (paidPick) {
+              const juror = await invokeOpenRouter(paidPick.candidate, key);
+              if (returnedRealVerdict(juror)) {
+                return finish(juror, "openrouter-paid", paidPick.curatedMiss ? ["TIEBREAKER_CURATED_LIST_MISSED:paid"] : [], paidPick.candidate);
+              }
+              downLanes.push(jurorDownLane(juror));
+              if (juror.tokens_in || juror.tokens_out) failedCost = estimateOpenRouterCost(juror, paidPick.candidate);
+            }
+          }
+          continue;
         }
-        downLanes.push(jurorDownLane(juror));
-        if (juror.tokens_in || juror.tokens_out) failedCost = estimateOpenRouterCost(juror, paidPick.candidate);
+        const [routerPick] = await collectRouterJurors(prompt, 1, excludeFamilies, downLanes, deps.router, deps.runRouterFn, { tier, lane });
+        if (routerPick) return finish(routerPick, "router-cascade", [`TIEBREAKER_TIER:router-cascade:${tier}`]);
       }
     }
 
-    const [routerPick] = await collectRouterJurors(prompt, 1, excludeFamilies, downLanes, deps.router, deps.runRouterFn);
-    if (routerPick) return finish(routerPick, "router-cascade", ["TIEBREAKER_TIER:router-cascade"]);
-
+    // LANE_PRIORITY tier 3: local CLIs, a distinct family only.
     const flags = ["TIEBREAKER_TIER:agy-codex-fallback"];
     let lastFailure: JurorResult | undefined;
     const cliLanes = [
@@ -2047,8 +2119,54 @@ export function createTiebreakerRunner(
       }
       lastFailure = juror;
     }
+
+    // LANE_PRIORITY tier 4: cascading escalation. No third distinct family is reachable, so only two
+    // families exist. Escalate INSIDE a family that already judged, to a different model (free lanes,
+    // paid lanes, then the local CLI's most capable model). It is not a third opinion: it is flagged.
+    const judged = new Set(excludeFamilies);
+    const escalationFlags = ["TIEBREAKER_TIER:cascading-escalation", ...flags.filter((f) => f.startsWith("CLI_LANE_SKIPPED"))];
+    const escalated = (juror: JurorResult, candidate?: OpenRouterCandidate) =>
+      finish(juror, "cascading-escalation", [...escalationFlags, `TIEBREAKER_SAME_FAMILY:${juror.family}`], candidate);
+    if (judged.size > 0) {
+      for (const tier of ["free", "paid"] as const) {
+        for (const lane of order) {
+          if (lane === "openrouter") {
+            if (!key) continue;
+            const found = await orDiscovery();
+            const pool = tier === "free" ? found.byFamily : (found.paidByFamily ?? {});
+            const picks = Object.entries(pool).filter(([family]) => judged.has(family.toLowerCase()))
+              .flatMap(([, list]) => list).filter((candidate) => !excludeModels.has(candidate.id)).slice(0, 2);
+            for (const candidate of picks) {
+              const juror = await invokeOpenRouter(candidate, key);
+              if (returnedRealVerdict(juror)) return escalated(juror, candidate);
+              downLanes.push(jurorDownLane(juror));
+            }
+            continue;
+          }
+          for (const router of enabledRouters(deps.router, tier)) {
+            if (router.spec.id !== lane) continue;
+            let models: RouterModel[] = [];
+            try { models = await discoverRouterModels(router, deps.router, true); } catch { continue; }
+            const run = deps.runRouterFn ?? runRouterModel;
+            for (const model of models.filter((m) => judged.has(m.family) && !excludeModels.has(`${router.spec.id}:${m.id}`)).slice(0, 2)) {
+              const juror = await invokeJuror(() => run(router, model, prompt, deps.router), model.family, `${router.spec.id}:${model.id}`);
+              if (returnedRealVerdict(juror)) return escalated(juror);
+              downLanes.push(jurorDownLane(juror));
+            }
+          }
+        }
+      }
+      for (const lane of cliLanes.filter((l) => judged.has(l.family))) {
+        const status = await cliReachable(lane.family);
+        if (!status.reachable) continue;
+        const juror = await invokeJuror(lane.run, lane.family, lane.model);
+        if (returnedRealVerdict(juror)) return escalated(juror);
+        downLanes.push(jurorDownLane(juror));
+      }
+    }
+
     const unavailable = lastFailure ?? newJurorError("", "", ["TIEBREAKER_NO_DISTINCT_FAMILY"],
-      "No family-distinct tiebreaker available; configure an eligible OpenRouter lane or select an explicit override." +
+      "No family-distinct tiebreaker available and cascading escalation found no usable model; configure an eligible router lane or select an explicit override." +
       (skippedLanes.length ? ` Local OAuth lanes skipped as down: ${skippedLanes.join("; ")}.` : "") +
       (excludeFamilies.length ? ` Families already judged in stage 1: ${excludeFamilies.join(", ")}.` : ""));
     return finish(unavailable, "agy-codex-fallback", flags);
@@ -2258,6 +2376,7 @@ export async function runCascade(
   if (escalate) {
     big = await invokeJuror(() => activeJudges.tiebreaker(prompt, tb, {
       excludeFamilies: small.filter(returnedRealVerdict).map((j) => j.family),
+      excludeModels: small.filter(returnedRealVerdict).map((j) => j.model),
     }), "", tb ?? "");
     bigMeta = tiebreakerMetaMap.get(big);
   }
@@ -2298,7 +2417,8 @@ export async function runCascade(
 
   // Cost estimate: $0 for OpenRouter free models, real pricing for paid OpenRouter, PRICING table for agy/codex
   const smallCost =
-    panelSource === "openrouter-default" || panelSource === "router-cascade" ? 0 : estimateCost(small, "cheapest");
+    (panelSource === "openrouter-default" || panelSource === "router-cascade" ? 0 : estimateCost(small, "cheapest"))
+    + (smallMeta?.costUsd ?? 0);
   const bigCost = !big ? 0 : bigMeta?.candidate
     ? estimateOpenRouterCost(big, bigMeta.candidate)
     : estimateCost([big], "mostCapable");
