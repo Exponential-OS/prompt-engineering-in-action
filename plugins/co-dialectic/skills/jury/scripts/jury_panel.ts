@@ -38,10 +38,12 @@ import {
   unlinkSync,
   appendFileSync,
   mkdirSync,
+  writeFileSync,
 } from "fs";
 import { homedir, tmpdir } from "os";
-import { basename, dirname, join } from "path";
+import { basename, dirname, join, resolve } from "path";
 import { createHash, randomUUID } from "node:crypto";
+import { runFixLoop, parseRequiredFixes, buildFixerPrompt, extractRevised, type RequiredFix, type FixLoopReport } from "./autofix.ts";
 import {
   detectCapabilities,
   type Lane,
@@ -64,6 +66,8 @@ export interface JurorResult {
   latency_ms: number;
   raw_response: string;
   error: string | null;
+  /** Present only when the judge was asked for fixes (fix-and-rejudge mode). */
+  required_fixes?: RequiredFix[];
 }
 
 export interface CrossFamilyDownLane {
@@ -118,6 +122,7 @@ interface CascadeResult {
   cost_vs_naive_parallel_jury_ratio: number | null;
   artifact: ArtifactRecord;
   quality_log_write_error?: string;
+  fix_loop?: FixLoopReport;
 }
 
 interface ParsedArgs {
@@ -128,6 +133,9 @@ interface ParsedArgs {
   tiebreaker: string | null;
   persona: string | null;
   silent: boolean;
+  autoFix: boolean;
+  maxFixRounds: number;
+  revisedOut: string | null;
 }
 
 // ─── Config — model pins loaded from CO_DIALECTIC_ENV ───────────────────────
@@ -1005,18 +1013,23 @@ export function describeArtifact(text: string, artifactFile: string | null = nul
 /** Shared boundary for inline/file inputs: prompt and receipt use the same text. */
 export function prepareArtifactPrompt(
   rubricText: string, text: string, persona: string | null, artifactFile: string | null,
+  requestFixes = false,
 ): { prompt: string; artifact: ArtifactRecord } {
   // No trimming, normalization, or truncation: buildPrompt embeds text verbatim.
   return {
-    prompt: buildPrompt(rubricText, text, persona),
+    prompt: buildPrompt(rubricText, text, persona, requestFixes),
     artifact: describeArtifact(text, artifactFile),
   };
 }
 
-export function buildPrompt(rubricText: string, artifact: string, persona?: string | null): string {
+export function buildPrompt(rubricText: string, artifact: string, persona?: string | null, requestFixes = false): string {
   const personaPrefix = persona && persona.trim()
     ? `Judge as ${persona.trim()} — channel the top-0.001% standard in their domain; scrutinize as they would and catch the minute details they would catch.\n\n`
     : "";
+  const schema = requestFixes
+    ? `{"verdict":"pass"|"fail"|"uncertain","confidence":0-100,"flags":["short reason 1"],"required_fixes":[{"fix":"one concrete edit","changes_meaning":true|false}]}
+required_fixes: list each concrete edit needed to make this pass. Set changes_meaning to false ONLY for edits that leave the author's meaning, thesis, claims and framing untouched (typos, wording, formatting, a wrong date or number the author's own sources correct). Set it to true for anything that alters what the author is saying or arguing. If unsure, true. Use [] when verdict is pass.`
+    : `{"verdict":"pass"|"fail"|"uncertain","confidence":0-100,"flags":["short reason 1","short reason 2"]}`;
   return `${personaPrefix}${rubricText}
 
 ARTIFACT:
@@ -1025,7 +1038,7 @@ ${artifact}
 \`\`\`
 
 Return ONLY a single JSON object on one line. No markdown fences. No prose. Exactly this schema:
-{"verdict":"pass"|"fail"|"uncertain","confidence":0-100,"flags":["short reason 1","short reason 2"]}`;
+${schema}`;
 }
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
@@ -1197,6 +1210,7 @@ export function parseVerdict(
     latency_ms: latencyMs,
     raw_response: raw,
     error: null,
+    ...(Array.isArray(obj["required_fixes"]) ? { required_fixes: parseRequiredFixes(obj["required_fixes"]) } : {}),
   };
 }
 
@@ -2142,6 +2156,8 @@ export interface RunCascadeOptions {
   shadowSmall?: (prompt: string) => Promise<JurorResult[]>;
   shadowTiebreaker?: (prompt: string) => Promise<JurorResult>;
   onShadowPromise?: (promise: Promise<void>) => void;
+  /** Ask judges for structured required_fixes (fix-and-rejudge mode). */
+  requestFixes?: boolean;
 }
 
 /** Known accepted gaps (XOS-521 Stage B, after 2 rounds of cross-family jury review plus one
@@ -2193,7 +2209,7 @@ export async function runCascade(
   }
 
   const effectivePersona = resolvePersona(rubricSlug, cliPersona);
-  const prepared = prepareArtifactPrompt(template, artifact, effectivePersona, artifactFile);
+  const prepared = prepareArtifactPrompt(template, artifact, effectivePersona, artifactFile, options.requestFixes === true);
   const { prompt } = prepared;
 
   const env = options.env ?? process.env;
@@ -2417,6 +2433,48 @@ export function serializeOutput(value: unknown, pretty = false): string {
   return pretty ? JSON.stringify(value, null, 2) : JSON.stringify(value);
 }
 
+// ─── Fix-and-rejudge: default fixer ──────────────────────────────────────────
+
+export const EXIT_HELD_FOR_OWNER = 4;
+
+/** Default fixer: ask the first lane that returns text to apply ONLY the listed fixes. It reuses
+ * the judge lanes (OpenRouter strict-ZDR, attested routers, agy, codex), so the draft goes to the
+ * same privacy-vetted surfaces the jury already uses. Lanes answer through parseVerdict, which
+ * keeps the model's raw text even when it is not a verdict, so `raw_response` is the revision. */
+export async function defaultFixer(
+  artifact: string,
+  fixes: readonly string[],
+  deps: OpenRouterPanelDeps = {},
+): Promise<string | null> {
+  const prompt = buildFixerPrompt(artifact, fixes);
+  const revisionOf = (juror: JurorResult): string | null => extractRevised(juror.raw_response ?? "");
+  const key = deps.key ?? resolveOpenRouterKey(deps.env, deps.fileEnv);
+  if (key) {
+    const discovery = await discoverOpenRouter(deps.discover ?? discoveryForEnv(deps.env));
+    const runOr = deps.runOpenRouterFn ?? runOpenRouter;
+    for (const candidate of Object.values(discovery.byFamily).flat().slice(0, 3)) {
+      const revised = revisionOf(await invokeJuror(() => runOr(candidate, prompt, { key }), openRouterFamily(candidate) ?? "openrouter", candidate.id));
+      if (revised) return revised;
+    }
+  }
+  const runRouter = deps.runRouterFn ?? runRouterModel;
+  for (const router of enabledRouters(deps.router)) {
+    let models: RouterModel[] = [];
+    try { models = await discoverRouterModels(router, deps.router); } catch { continue; }
+    for (const model of models.slice(0, 2)) {
+      const revised = revisionOf(await invokeJuror(() => runRouter(router, model, prompt, deps.router), model.family, `${router.spec.id}:${model.id}`));
+      if (revised) return revised;
+    }
+  }
+  const googleFn = deps.runGoogleFn ?? runGoogleJudge;
+  const codexFn = deps.runCodexFn ?? runCodex;
+  for (const run of [() => googleFn(prompt, "mostCapable"), () => codexFn(BIG_OPENAI, prompt)]) {
+    const revised = revisionOf(await invokeJuror(run, "", ""));
+    if (revised) return revised;
+  }
+  return null;
+}
+
 // ─── CLI argument parsing ───────────────────────────────────────────────────
 
 function printUsageError(msg: string): never {
@@ -2426,7 +2484,13 @@ function printUsageError(msg: string): never {
       "                                  [--rubric-text <text>] [--tiebreaker <model>]\n" +
       "                                  [--persona <name(s)>]\n" +
       "                                  [--silent]\n" +
+      "                                  [--auto-fix] [--max-fix-rounds <1-5>] [--revised-out <path>]\n" +
       "\n" +
+      "  --auto-fix       Fix-and-rejudge: apply the judges' NON-meaning-changing required fixes\n" +
+      "                   and re-run the jury (default 2 rounds, --max-fix-rounds, 1-5). A fix that\n" +
+      "                   would change meaning/thesis/framing is NEVER applied: it is held for the\n" +
+      "                   owner and the CLI exits 4. Also enabled by JURY_AUTOFIX=1.\n" +
+      "  --revised-out    Write the final revised draft here (never overwrites --artifact-file).\n" +
       "  --persona        Inject a persona lens into every judge prompt.\n" +
       "                   E.g.: --persona \"Steve Jobs + Jony Ive\"\n" +
       "                   Also readable from env: JUDGE_PANEL_PERSONAS\n" +
@@ -2450,6 +2514,9 @@ function parseArgs(argv: string[]): ParsedArgs {
     // Seed from env first; CLI flag (parsed below) wins over it.
     persona: process.env["JUDGE_PANEL_PERSONAS"] ?? null,
     silent: false,
+    autoFix: process.env["JURY_AUTOFIX"] === "1",
+    maxFixRounds: Number(process.env["JURY_AUTOFIX_MAX_ROUNDS"] ?? 2) || 2,
+    revisedOut: null,
   };
 
   let i = 0;
@@ -2476,6 +2543,15 @@ function parseArgs(argv: string[]): ParsedArgs {
       args.artifactFile = needsValue("--artifact-file");
     } else if (a === "--tiebreaker") {
       args.tiebreaker = needsValue("--tiebreaker");
+    } else if (a === "--auto-fix") {
+      args.autoFix = true;
+      i += 1;
+    } else if (a === "--max-fix-rounds") {
+      const n = Number(needsValue("--max-fix-rounds"));
+      if (!Number.isInteger(n) || n < 1 || n > 5) printUsageError("--max-fix-rounds must be an integer 1-5");
+      args.maxFixRounds = n;
+    } else if (a === "--revised-out") {
+      args.revisedOut = needsValue("--revised-out");
     } else if (a === "--silent") {
       args.silent = true;
       i += 1;
@@ -2486,6 +2562,9 @@ function parseArgs(argv: string[]): ParsedArgs {
     }
   }
 
+  if (args.revisedOut && args.artifactFile && resolve(args.revisedOut) === resolve(args.artifactFile)) {
+    printUsageError("--revised-out must not be the --artifact-file: the owner's draft is never overwritten");
+  }
   if (!args.rubric) {
     printUsageError("--rubric is required");
   }
@@ -2539,7 +2618,18 @@ async function main(): Promise<number> {
   let result: CascadeResult;
   let shadowPromise: Promise<void> | undefined;
   try {
-    result = await runCascade(
+    if (args.autoFix) {
+      const loop = await runFixLoop(artifact, {
+        maxRounds: args.maxFixRounds,
+        judge: (text) => runCascade(args.rubric, text, args.rubricText, args.tiebreaker, args.persona,
+          args.artifactFile, undefined, { requestFixes: true, shadowCompareRate: 0 }),
+        fixer: (text, fixes) => defaultFixer(text, fixes),
+      });
+      result = { ...loop.result, fix_loop: loop.report };
+      if (args.revisedOut && loop.report.revised_artifact !== artifact) {
+        writeFileSync(args.revisedOut, loop.report.revised_artifact, "utf-8");
+      }
+    } else result = await runCascade(
       args.rubric,
       artifact,
       args.rubricText,
@@ -2577,7 +2667,13 @@ async function main(): Promise<number> {
     process.stdout.write(json + "\n", (error) => error ? reject(error) : resolve());
   });
 
-  const code = exitCodeFor(result);
+  const code = result.fix_loop?.status === "held_for_owner" ? EXIT_HELD_FOR_OWNER : exitCodeFor(result);
+  if (code === EXIT_HELD_FOR_OWNER) {
+    process.stderr.write(
+      `jury: HELD FOR OWNER — ${result.fix_loop!.held_for_owner.length} required fix(es) would change meaning, thesis or framing ` +
+        `and were NOT applied. See fix_loop.held_for_owner in the JSON above.\n`,
+    );
+  }
   if (code === EXIT_NOT_REVIEWED) {
     // The JSON already carries the detail. stderr carries the one sentence a
     // human reading a failed CI step needs, because stdout is usually piped.

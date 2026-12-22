@@ -207,6 +207,25 @@ of these routers publishes a machine-readable ZDR catalog. Models are discovered
 live from `<base>/models`; `JURY_<ID>_MODELS` overrides discovery. No model IDs
 are pinned in code.
 
+### Fix-and-rejudge (`--auto-fix`, 5.5.0)
+
+`bun run jury_panel.ts --rubric <slug> --artifact-file draft.md --auto-fix [--max-fix-rounds N] [--revised-out revised.md]`
+(or `JURY_AUTOFIX=1`, `JURY_AUTOFIX_MAX_ROUNDS`). Off by default, so existing gates never mutate anything.
+
+When the panel fails a draft, judges are asked for `required_fixes`, each tagged `changes_meaning: true|false`.
+The loop applies the fixes tagged `false`, then re-judges, for at most N fix rounds (default 2, max 5; N+1
+judgings, the last verifies the final fix). A fix that would change the owner's meaning, thesis or framing is
+**never applied**: it goes to `fix_loop.held_for_owner` and the CLI exits **4**.
+
+The meaning boundary fails closed. A fix is applied only if a judge said boolean `changes_meaning: false` and no
+judge said otherwise about the same fix. Missing, null, string, or judges disagreeing: held.
+
+`fix_loop.status`: `passed`, `held_for_owner`, `no_fixes_offered`, `max_rounds`, `fixer_failed` (no lane
+returned a revision, it changed nothing, or length drifted more than 35%), `not_reviewed`, `not_failing`.
+The fixer reuses the judge lanes (OpenRouter strict-ZDR, attested routers, agy, codex), so the draft only goes
+to surfaces the jury already trusts. `--revised-out` never overwrites `--artifact-file`; the revised text is
+also in `fix_loop.revised_artifact`.
+
 ### Quality telemetry & shadow comparison
 
 - **Quality log (`$JURY_QUALITY_LOG`, default `~/.co-dialectic/jury-quality-log.jsonl`)**
