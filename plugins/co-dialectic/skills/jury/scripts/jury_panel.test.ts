@@ -1194,13 +1194,25 @@ describe("XOS-521 Stage B: OpenRouter default cascade", () => {
         ? { reachable: false, reason: "Not logged in. Run `codex login`" }
         : { reachable: true },
     });
-    // google already judged stage 1; codex is down: no lane may run, and the reason is reported.
+    // google already judged stage 1; codex is down, so it is never spawned. Only one family is left, so
+    // the last tier (cascading escalation) re-asks google with its most capable model.
     const res = await tiebreaker("review", undefined, { excludeFamilies: ["google"] });
     expect(codexCalls).toBe(0);
-    expect(googleCalls).toBe(0);
-    expect(res.verdict).toBe("error");
-    expect(res.error ?? "").toContain("openai: Not logged in");
-    expect(res.error ?? "").toContain("google");
+    expect(googleCalls).toBe(1);
+    expect(res.verdict).toBe("pass");
+    // If even the escalation fails, nothing is hidden: the down lane is named in the error.
+    const failing = createTiebreakerRunner({
+      key: "",
+      runGoogleFn: async () => juror("google", "gemini-pro", "error"),
+      runCodexFn: async () => { codexCalls++; return juror("openai", "gpt", "pass"); },
+      cliReachable: async (family) => family === "openai"
+        ? { reachable: false, reason: "Not logged in. Run `codex login`" } : { reachable: true },
+    });
+    const dead = await failing("review", undefined, { excludeFamilies: ["google"] });
+    expect(codexCalls).toBe(0);
+    expect(dead.verdict).toBe("error");
+    expect(dead.error ?? "").toContain("openai: Not logged in");
+    googleCalls = 0;
     // With nothing excluded, the live lane still runs ahead of the down one.
     const live = await tiebreaker("review");
     expect(live.verdict).toBe("pass");
@@ -1503,12 +1515,14 @@ describe("XOS-521 jury review regressions", () => {
       runGoogleFn: async () => { calls.push("google"); return juror("google", "m", "pass"); },
       runCodexFn: async () => { calls.push("openai"); return juror("openai", "m", "pass"); },
     });
+    // Both local families already judged: no third family exists, so the last tier (cascading escalation)
+    // re-asks a judged family with its most capable model instead of giving up.
     expect(await tiebreaker("review", undefined, { excludeFamilies: [" Google ", "openai"] }))
-      .toMatchObject({ verdict: "error", flags: ["TIEBREAKER_NO_DISTINCT_FAMILY"] });
-    expect(calls).toEqual([]);
+      .toMatchObject({ verdict: "pass", family: "google" });
+    expect(calls).toEqual(["google"]);
     expect((await tiebreaker("review", undefined, { excludeFamilies: ["google"] })).family).toBe("openai");
     expect((await tiebreaker("review", undefined, { excludeFamilies: ["openai"] })).family).toBe("google");
-    expect(calls).toEqual(["openai", "google"]);
+    expect(calls).toEqual(["google", "openai", "google"]);
     expect((await tiebreaker("review", "gemini-explicit", { excludeFamilies: ["google", "openai"] })).family)
       .toBe("google");
   });

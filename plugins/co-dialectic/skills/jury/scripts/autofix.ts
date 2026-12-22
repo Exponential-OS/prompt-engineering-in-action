@@ -49,8 +49,12 @@ export interface FixLoopReport {
   enabled: true;
   max_rounds: number;
   status: FixLoopStatus;
-  /** Verdict on the draft EXACTLY as submitted (round 1). final_verdict describes revised_artifact. */
+  /** Verdict on the draft EXACTLY as submitted (round 1). The top-level `final_verdict` is this same verdict:
+   * a caller that reads it can never be told "pass" about a draft that was rewritten behind its back. */
   original_verdict: string;
+  /** Verdict and confidence on `revised_artifact` (the last round judged). Equals the original when nothing was applied. */
+  revised_verdict: string;
+  revised_confidence: number;
   rounds: RoundRecord[];
   /** Flags the plugin refused to apply. Never empty when status is held_for_owner. */
   held_for_owner: HeldFlag[];
@@ -169,10 +173,13 @@ export async function runFixLoop<R extends CascadeLike>(
   let current = artifact;
   let held: HeldFlag[] = [];
 
+  let first: R | undefined;
   const finish = (result: R, status: FixLoopStatus, stopped_reason: string) => ({
-    result,
+    // The top-level result is ALWAYS the judgment of the draft as submitted; the revised outcome lives in the report.
+    result: first ?? result,
     report: {
-      enabled: true as const, max_rounds: maxRounds, status, original_verdict: rounds[0]?.verdict ?? "error", rounds, held_for_owner: held,
+      enabled: true as const, max_rounds: maxRounds, status, original_verdict: rounds[0]?.verdict ?? "error",
+      revised_verdict: result.final_verdict, revised_confidence: Number((result as { final_confidence?: number }).final_confidence ?? 0), rounds, held_for_owner: held,
       original_artifact_sha256: originalSha, final_artifact_sha256: sha256(current),
       revised_artifact: current, stopped_reason,
     },
@@ -181,6 +188,7 @@ export async function runFixLoop<R extends CascadeLike>(
   // maxRounds fix rounds means up to maxRounds + 1 judgings: the last one verifies the final fix.
   for (let round = 1; ; round++) {
     const result = await deps.judge(current);
+    first ??= result;
     const record: RoundRecord = { round, verdict: result.final_verdict, artifact_sha256: sha256(current), applied: [], held: [] };
     rounds.push(record);
 

@@ -225,14 +225,24 @@ describe("auto-fix is ON by default", () => {
     expect(resolveAutoFix({}, ["--no-auto-fix", "--auto-fix"])).toBe(true);
     expect(resolveAutoFix({}, ["--auto-fix", "--no-auto-fix"])).toBe(false);
   });
-  test("report keeps the verdict on the draft as submitted", async () => {
+  test("top-level result is the verdict on the draft AS SUBMITTED; the revised outcome is in the report", async () => {
     const out = await runFixLoop("a realistic length draft ".repeat(10), {
       maxRounds: 2,
       judge: async (t) => t.endsWith("x") ? cascade("pass") : cascade("fail", [safe("f")]),
       fixer: async (t) => t + "x",
     });
+    expect(out.result.final_verdict).toBe("fail");
     expect(out.report.original_verdict).toBe("fail");
-    expect(out.result.final_verdict).toBe("pass");
+    expect(out.report.revised_verdict).toBe("pass");
+    expect(out.report.status).toBe("passed");
+  });
+  test("a gate reading final_verdict cannot be told pass about a rewritten draft", async () => {
+    const out = await runFixLoop("a realistic length draft ".repeat(10), {
+      maxRounds: 1,
+      judge: async (t) => t.endsWith("x") ? cascade("pass") : cascade("fail", [safe("f")]),
+      fixer: async (t) => t + "x",
+    });
+    expect(out.result.final_verdict).not.toBe("pass");
   });
   test("the judge gate opts out, so it still judges the artifact as submitted", () => {
     const gate = readFileSync(join(import.meta.dir, "../../../hooks/task-completed-judge-gate.ts"), "utf-8");

@@ -1468,3 +1468,18 @@ Pre-3.0 history lives in git tags and commit log. `git log --oneline --tags` for
 
 - The marketplace validator rejected 5.5.0: `jury_panel.ts` defaulted the workspace env file to a path in the author's home directory (a leak and a product bug on every other machine; the pattern predates 5.5.0 in `resolveOpenRouterKey` and was copied into the router settings reader). Both now go through one helper with **no default**: the file is used only when `CYBORG_WORKSPACE_ENV` is set (process env, then `~/.co-dialectic/.env`).
 - **Migration:** if your keys live in a workspace `.env`, add `CYBORG_WORKSPACE_ENV=<path>` to `~/.co-dialectic/.env`.
+
+---
+
+## [5.6.0] - 2026-12-22 - lane priority: free routers, paid routers, local, cascading escalation (XOS-521)
+
+Owner rule (Anand, 12:45 PM PT): "prioritize routers (free first, then paid), local, then cascading escalation when only 2 models available."
+
+- **Encoded as `LANE_PRIORITY`** in `jury_panel.ts`; the small panel and the tiebreaker both walk it. Free lanes (OpenRouter free + routers with tier `free`) are exhausted before any paid lane; paid lanes before agy/codex; local before escalation.
+- **Router tiers.** Cloudflare, Groq, Cerebras default to `free`; Nebius to `paid`; `JURY_<ID>_TIER` overrides. Tier beats lane order. Cloudflare leads the default lane order (`cloudflare,openrouter,groq,cerebras,nebius`); `openrouter` is now a lane in that list.
+- **Paid OpenRouter now serves the small panel too** (it previously only served the tiebreaker), and is costed.
+- **New last tier, cascading escalation.** With only two families reachable the tiebreaker used to return `TIEBREAKER_NO_DISTINCT_FAMILY` (exit 3, "not reviewed"). It now re-asks a judged family with a different, more capable model, flagged `TIEBREAKER_TIER:cascading-escalation` + `TIEBREAKER_SAME_FAMILY:<family>`. It is explicitly not a third opinion. Two older tests pinned the old give-up behavior and were updated.
+- **Safety fix to default-on auto-fix:** top-level `final_verdict` / `final_confidence` are now ALWAYS the judgment of the draft as submitted (5.5.x reported the REVISED draft's verdict). A gate that reads `final_verdict` (the `human-judgment-primacy` Stop hook does, via `--silent`) could otherwise have been told `pass` about text the loop had rewritten. The revised outcome is in `fix_loop.revised_verdict` / `revised_confidence` / `revised_artifact`.
+- Unchanged: auto-fix default-on (`--no-auto-fix` / `JURY_AUTOFIX=0`), the fail-closed meaning guard, the 35% drift guard.
+- Tests: new `lane_priority.test.ts` (16); the order and the escalation tier are each mutation-checked.
+
