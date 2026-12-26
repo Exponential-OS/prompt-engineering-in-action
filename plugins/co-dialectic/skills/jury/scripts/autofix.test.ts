@@ -130,12 +130,12 @@ describe("runFixLoop", () => {
       judge: async (text) => text === "draft v0"
         ? cascade("fail", [safe("fix comma"), meaning("reframe the ask")])
         : cascade("fail", [meaning("reframe the ask")]),
-      fixer: async (t, fixes) => { sent.push([...fixes]); return "draft v1"; },
+      fixer: async (t, fixes) => { sent.push([...fixes]); return "draft, v0"; },
     });
     expect(sent).toEqual([["fix comma"]]);
     expect(out.report.status).toBe("held_for_owner");
     expect(out.report.held_for_owner.map((h) => h.fix)).toEqual(["reframe the ask"]);
-    expect(out.report.revised_artifact).toBe("draft v1");
+    expect(out.report.revised_artifact).toBe("draft, v0");
   });
 
   test("bounded: maxRounds fix rounds, maxRounds+1 judgings, never more", async () => {
@@ -143,7 +143,7 @@ describe("runFixLoop", () => {
     const out = await runFixLoop("a realistic length draft ".repeat(10), {
       maxRounds: 2,
       judge: async () => { judged++; return cascade("fail", [safe(`fix ${judged}`)]); },
-      fixer: async (t) => { fixed++; return t + "x"; },
+      fixer: async (t) => { fixed++; return t + "!"; },
     });
     expect(out.report.status).toBe("max_rounds");
     expect([judged, fixed]).toEqual([3, 2]);
@@ -154,7 +154,7 @@ describe("runFixLoop", () => {
     await runFixLoop("a realistic length draft ".repeat(10), {
       maxRounds: 99,
       judge: async () => { judged++; return cascade("fail", [safe(`fix ${judged}`)]); },
-      fixer: async (t) => t + "x",
+      fixer: async (t) => t + "!",
     });
     expect(judged).toBe(6);
   });
@@ -228,8 +228,8 @@ describe("auto-fix is ON by default", () => {
   test("top-level result is the verdict on the draft AS SUBMITTED; the revised outcome is in the report", async () => {
     const out = await runFixLoop("a realistic length draft ".repeat(10), {
       maxRounds: 2,
-      judge: async (t) => t.endsWith("x") ? cascade("pass") : cascade("fail", [safe("f")]),
-      fixer: async (t) => t + "x",
+      judge: async (t) => t.endsWith("!") ? cascade("pass") : cascade("fail", [safe("f")]),
+      fixer: async (t) => t + "!",
     });
     expect(out.result.final_verdict).toBe("fail");
     expect(out.report.original_verdict).toBe("fail");
@@ -239,8 +239,8 @@ describe("auto-fix is ON by default", () => {
   test("a gate reading final_verdict cannot be told pass about a rewritten draft", async () => {
     const out = await runFixLoop("a realistic length draft ".repeat(10), {
       maxRounds: 1,
-      judge: async (t) => t.endsWith("x") ? cascade("pass") : cascade("fail", [safe("f")]),
-      fixer: async (t) => t + "x",
+      judge: async (t) => t.endsWith("!") ? cascade("pass") : cascade("fail", [safe("f")]),
+      fixer: async (t) => t + "!",
     });
     expect(out.result.final_verdict).not.toBe("pass");
   });

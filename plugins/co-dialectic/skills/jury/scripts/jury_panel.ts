@@ -44,6 +44,7 @@ import { homedir, tmpdir } from "os";
 import { basename, dirname, join, resolve } from "path";
 import { createHash, randomUUID } from "node:crypto";
 import { runFixLoop, parseRequiredFixes, buildFixerPrompt, extractRevised, type RequiredFix, type FixLoopReport } from "./autofix.ts";
+import { applyXLengthGuard, rubricHasXLimit, xLengthPromptNote, xWeightedLength, type XLengthGuardRecord } from "./x_length.ts";
 import {
   detectCapabilities,
   type Lane,
@@ -123,6 +124,8 @@ interface CascadeResult {
   cost_vs_naive_parallel_jury_ratio: number | null;
   artifact: ArtifactRecord;
   quality_log_write_error?: string;
+  /** Present when the rubric states an X 280 limit: deterministic weighted length and any fabricated >280 claims discarded. */
+  x_length_guard?: XLengthGuardRecord;
   fix_loop?: FixLoopReport;
 }
 
@@ -1065,6 +1068,8 @@ export function prepareArtifactPrompt(
 }
 
 export function buildPrompt(rubricText: string, artifact: string, persona?: string | null, requestFixes = false): string {
+  // X-length rubrics get the deterministic weighted count so judges never have to estimate it.
+  const lengthNote = rubricHasXLimit(rubricText) ? xLengthPromptNote(xWeightedLength(artifact.trim())) + "\n\n" : "";
   const personaPrefix = persona && persona.trim()
     ? `Judge as ${persona.trim()} — channel the top-0.001% standard in their domain; scrutinize as they would and catch the minute details they would catch.\n\n`
     : "";
@@ -1079,7 +1084,7 @@ ARTIFACT:
 ${artifact}
 \`\`\`
 
-Return ONLY a single JSON object on one line. No markdown fences. No prose. Exactly this schema:
+${lengthNote}Return ONLY a single JSON object on one line. No markdown fences. No prose. Exactly this schema:
 ${schema}`;
 }
 
@@ -2359,6 +2364,9 @@ export async function runCascade(
       ? "agy-codex-fallback"
       : small.some((j) => j.family === "google") ? "openrouter-agy-hybrid" : "openrouter-default");
 
+  // Deterministic X-length guard: runs BEFORE aggregation so a fabricated >280 fail cannot drive escalation.
+  const xGuard = applyXLengthGuard(small, artifact, template);
+
   const { agreement, confidenceTier, escalate } = aggregate(small);
 
   // Confirm the primary panel succeeded before starting its shadow. The
@@ -2379,6 +2387,10 @@ export async function runCascade(
       excludeModels: small.filter(returnedRealVerdict).map((j) => j.model),
     }), "", tb ?? "");
     bigMeta = tiebreakerMetaMap.get(big);
+    if (xGuard) {
+      const tbRecord = applyXLengthGuard([big], artifact, template);
+      if (tbRecord) xGuard.discarded.push(...tbRecord.discarded);
+    }
   }
 
   const {
@@ -2533,6 +2545,7 @@ export async function runCascade(
     cost_usd_estimate: costActual,
     cost_vs_naive_parallel_jury_ratio: ratio,
     artifact: prepared.artifact,
+    ...(xGuard ? { x_length_guard: xGuard } : {}),
     ...(qualityLogError ? { quality_log_write_error: qualityLogError } : {}),
   };
 }
